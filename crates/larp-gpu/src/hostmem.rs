@@ -508,6 +508,9 @@ impl fmt::Display for MinuteSummary {
                 heaps.live, mib(heaps.live_bytes), heaps.empty, mib(heaps.empty_bytes), heaps.lost_pieces,
             )?;
         }
+        for (kind, [free, bytes]) in crate::heaps::CARD_KINDS.iter().zip(self.heaps.card_kinds) {
+            write!(f, " heaps_{kind:?}_mib={:.3}/{:.3}", mib(free), mib(bytes))?;
+        }
         let rt = &self.rt;
         let ratio = if rt.slab_bytes == 0 { 0.0 } else { rt.leased_bytes as f64 / rt.slab_bytes as f64 };
         write!(

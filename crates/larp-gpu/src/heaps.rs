@@ -73,6 +73,9 @@ pub(crate) fn low_end(dedicated: u64) -> bool {
 const MID_CARD: u64 = 16 << 30;
 const GEOMETRY_CARD: u64 = 6656 << 20;
 const GEOMETRY_TILES_HEAP: u64 = 4 << 20;
+/// Empty geometry heaps kept on a card over [`GEOMETRY_CARD`]: the 16 MiB the one spare heap of
+/// the shared kind kept there.
+const GEOMETRY_SPARES: usize = 4;
 const LARGE_CARD_SLAB_HEAP: u64 = 16 << 20;
 const LARGE_CARD_GEOMETRY_HEAP: u64 = 32 << 20;
 
@@ -88,17 +91,34 @@ fn isolated_on_large_card(dedicated: u64, mid: bool, isolate: bool) -> bool {
     isolate && dedicated != 0 && !split_card(dedicated, mid)
 }
 
-fn geometry_tiles(kind: Kind, pool: crate::hostmem::Pool, dedicated: u64, len: u64) -> Kind {
-    geometry_tiles_with(kind, pool, dedicated, len, crate::cardmem::mid_tier(), crate::perf_flags::card_subheaps())
+/// Whether geometry's chunks have heaps of their own, one chunk each, on a card of `dedicated`
+/// bytes: up to [`GEOMETRY_CARD`], and with `wanted` on every card under [`LOW_END`].
+///
+/// In heaps of 16 MiB a chunk of 4 MiB shares with the 64 KiB chunks of ray tracing's structure
+/// memory, a heap stays for as long as one piece of it does, and one small chunk left in it
+/// makes a geometry chunk's place unusable. Players' logs from 8 GB cards had 200 to 400 MB of
+/// free space in the layer's buffer heaps during play.
+fn own_geometry_heaps(dedicated: u64, wanted: bool) -> bool {
+    dedicated != 0 && (dedicated <= GEOMETRY_CARD || (wanted && low_end(dedicated)))
 }
 
-fn geometry_tiles_with(kind: Kind, pool: crate::hostmem::Pool, dedicated: u64, len: u64, mid: bool, isolate: bool) -> Kind {
+fn geometry_heaps_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        crate::perf_flags::flag_on_default_on(std::env::var("LARP_GEOMETRY_HEAPS").ok().as_deref())
+    })
+}
+
+fn geometry_tiles(kind: Kind, pool: crate::hostmem::Pool, dedicated: u64, len: u64) -> Kind {
+    geometry_tiles_with(kind, pool, dedicated, len, crate::cardmem::mid_tier(), crate::perf_flags::card_subheaps(), geometry_heaps_wanted())
+}
+
+fn geometry_tiles_with(kind: Kind, pool: crate::hostmem::Pool, dedicated: u64, len: u64, mid: bool, isolate: bool, own: bool) -> Kind {
     use crate::hostmem::Pool::{Geometry, RayTracing};
     if kind != Kind::CardTiles {
         return kind;
     }
-    let small_card = dedicated != 0 && dedicated <= GEOMETRY_CARD;
-    if pool == Geometry && small_card && len <= GEOMETRY_TILES_HEAP {
+    if pool == Geometry && own_geometry_heaps(dedicated, own) && len <= GEOMETRY_TILES_HEAP {
         return Kind::CardGeomTiles;
     }
     if !isolated_on_large_card(dedicated, mid, isolate) {
@@ -231,7 +251,7 @@ pub(crate) enum Kind {
     CardGeomTiles,
 }
 
-const CARD_KINDS: [Kind; 5] = [Kind::Card, Kind::CardSlabs, Kind::CardTiles, Kind::CardRtTiles, Kind::CardGeomTiles];
+pub(crate) const CARD_KINDS: [Kind; 5] = [Kind::Card, Kind::CardSlabs, Kind::CardTiles, Kind::CardRtTiles, Kind::CardGeomTiles];
 const PC_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
 const KIND_COUNT: usize = CARD_KINDS.len() + PC_KINDS.len();
 
@@ -257,6 +277,7 @@ impl Kind {
     fn spares(self, dedicated: u64) -> usize {
         match self {
             Kind::Card if !split(dedicated) => card_spares(),
+            Kind::CardGeomTiles if low_end(dedicated) && dedicated > GEOMETRY_CARD => GEOMETRY_SPARES,
             Kind::CardSlabs | Kind::CardRtTiles | Kind::CardGeomTiles => 0,
             _ => 1,
         }
@@ -864,6 +885,8 @@ pub(crate) fn card_census() -> [(Kind, u64, u64, usize); CARD_KINDS.len()] {
 pub(crate) struct VramSnapshot {
     pub(crate) card: HeapTotals,
     pub(crate) pc: HeapTotals,
+    /// The free bytes and all bytes of the heaps of each of [`CARD_KINDS`].
+    pub(crate) card_kinds: [[u64; 2]; CARD_KINDS.len()],
 }
 
 #[derive(Default)]
@@ -890,7 +913,12 @@ pub(crate) fn vram_snapshot() -> VramSnapshot {
         }
         totals
     };
-    VramSnapshot { card: summarize(&CARD_KINDS), pc: summarize(&PC_KINDS) }
+    let card_kinds = CARD_KINDS.map(|kind| {
+        let pool = pool(kind);
+        let bytes = |of: fn(&Heap) -> u64| pool.heaps.iter().flatten().map(of).sum::<u64>();
+        [bytes(|h| h.free_bytes), bytes(|h| h.size)]
+    });
+    VramSnapshot { card: summarize(&CARD_KINDS), pc: summarize(&PC_KINDS), card_kinds }
 }
 
 /// On each PC pool, live heaps include empty spares. Released figures are cumulative.
@@ -1604,17 +1632,17 @@ mod lifetime_heap_tests {
                 assert_eq!(card_heap_size_with(kind, vram, false), mib << 20, "{vram} {kind:?}");
                 assert_eq!(kind.spares(vram), 0);
             }
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, vram, 4 << 20, false, true), Kind::CardGeomTiles);
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, STEP, false, true), Kind::CardRtTiles);
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, 1 << 20, false, true), Kind::CardRtTiles);
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, 16 << 20, false, true), Kind::CardTiles);
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Copies, vram, STEP, false, true), Kind::CardTiles);
-            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, vram, 4 << 20, false, false), Kind::CardTiles);
-            assert_eq!(geometry_tiles_with(Kind::Card, Use::Geometry, vram, 4 << 20, false, true), Kind::Card);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, vram, 4 << 20, false, true, true), Kind::CardGeomTiles);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, STEP, false, true, true), Kind::CardRtTiles);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, 1 << 20, false, true, true), Kind::CardRtTiles);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::RayTracing, vram, 16 << 20, false, true, true), Kind::CardTiles);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Copies, vram, STEP, false, true, true), Kind::CardTiles);
+            assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, vram, 4 << 20, false, false, true), Kind::CardTiles);
+            assert_eq!(geometry_tiles_with(Kind::Card, Use::Geometry, vram, 4 << 20, false, true, true), Kind::Card);
         }
         assert_eq!(Kind::CardSlabs.resolved_with(0, false, true), Kind::Card);
         assert_eq!(card_heap_size_with(Kind::CardSlabs, 0, false), 128 << 20);
-        assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, 0, 4 << 20, false, true), Kind::CardTiles);
+        assert_eq!(geometry_tiles_with(Kind::CardTiles, Use::Geometry, 0, 4 << 20, false, true, true), Kind::CardTiles);
         assert_eq!(piece_len(Kind::CardRtTiles, 8 << 20, LARGE_CARD_SLAB_HEAP), Some(8 << 20));
         assert_eq!(piece_len(Kind::CardRtTiles, (8 << 20) + 1, LARGE_CARD_SLAB_HEAP), None);
         assert_eq!(piece_len(Kind::CardSlabs, 16 << 20, LARGE_CARD_SLAB_HEAP), Some(16 << 20));
@@ -1653,7 +1681,6 @@ mod lifetime_heap_tests {
         assert_eq!(geometry_tiles(Kind::CardTiles, Use::Geometry, 6656 << 20, 4 << 20), Kind::CardGeomTiles);
         assert_eq!(geometry_tiles(Kind::CardTiles, Use::Geometry, 6 << 30, (4 << 20) + 1), Kind::CardTiles);
         assert_eq!(geometry_tiles(Kind::CardTiles, Use::Geometry, 6 << 30, 8 << 20), Kind::CardTiles);
-        assert_eq!(geometry_tiles(Kind::CardTiles, Use::Geometry, (6656 << 20) + 1, piece), Kind::CardTiles);
         assert_eq!(geometry_tiles(Kind::CardTiles, Use::Geometry, 0, piece), Kind::CardTiles);
         assert_eq!(geometry_tiles(Kind::CardTiles, Use::RayTracing, 6 << 30, piece), Kind::CardTiles);
         assert_eq!(geometry_tiles(Kind::Card, Use::Geometry, 6 << 30, piece), Kind::Card);
@@ -1663,6 +1690,28 @@ mod lifetime_heap_tests {
         assert_eq!(Kind::CardGeomTiles.spares(6 << 30), 0);
         assert_eq!(piece_len(Kind::CardGeomTiles, 4 << 20, 4 << 20), Some(4 << 20));
         assert_eq!(piece_len(Kind::CardGeomTiles, (4 << 20) + 1, 4 << 20), None);
+    }
+
+    #[test]
+    fn geometry_has_its_own_heaps_on_every_card_under_ten_gb() {
+        use crate::hostmem::Pool as Use;
+        let at = |vram, pool, len, own| geometry_tiles_with(Kind::CardTiles, pool, vram, len, true, true, own);
+        let (six, eight, under_ten) = (6 << 30, 8176 << 20, (10 << 30) - 1);
+        for vram in [six, (6656 << 20) + 1, 7948 << 20, eight, under_ten] {
+            assert_eq!(at(vram, Use::Geometry, 4 << 20, true), Kind::CardGeomTiles, "{vram}");
+            assert_eq!(at(vram, Use::RayTracing, STEP, true), Kind::CardTiles, "{vram}");
+            // One chunk fills a heap: none is left in part.
+            let heap = card_heap_size_with(Kind::CardGeomTiles, vram, true);
+            assert_eq!(piece_len(Kind::CardGeomTiles, 4 << 20, heap), Some(heap), "{vram}");
+        }
+        assert_eq!(at(eight, Use::Geometry, 4 << 20, false), Kind::CardTiles, "switched off");
+        assert_eq!(at(six, Use::Geometry, 4 << 20, false), Kind::CardGeomTiles, "as before the switch");
+        for vram in [0, 10 << 30, 12 << 30] {
+            assert_eq!(at(vram, Use::Geometry, 4 << 20, true), Kind::CardTiles, "{vram}");
+        }
+        assert_eq!(Kind::CardGeomTiles.spares(eight) as u64 * GEOMETRY_TILES_HEAP, 16 << 20);
+        assert_eq!(Kind::CardGeomTiles.spares(six), 0);
+        assert_eq!(Kind::CardGeomTiles.spares(16 << 30), 0);
     }
 
     #[test]

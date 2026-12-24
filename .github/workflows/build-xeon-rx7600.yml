@@ -62,7 +62,11 @@ jobs:
             @("larp-shader", "--test", "reflection_fade_noise"),
             @("larp-gpu", "--lib", "atomic_slot_pool_multiword_alloc_retries_unrelated_word_changes"),
             @("larp-gpu", "--lib", "cardmem::reserve::tests"),
-            @("larp-gpu", "--lib", "pool_size_tests")
+            @("larp-gpu", "--lib", "pool_size_tests"),
+            @("larp-gpu", "--lib", "geometry_has_its_own_heaps_on_every_card_under_ten_gb"),
+            @("larp-gpu", "--lib", "legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory"),
+            @("larp-hle", "--lib", "bulk_reads_go_below_normal_only_where_processors_are_to_spare"),
+            @("larp-hle", "--lib", "a_worker_is_back_at_normal_priority_after_a_bulk_read")
           )
           foreach ($t in $tests) {
             Write-Host "=== cargo test -p $($t[0]) $($t[1]) $($t[2]) ==="
@@ -103,6 +107,8 @@ jobs:
           5. PR #678:    AtomicSlotPool multi-word CAS retry fix (removes spurious slot failures)
           6. PR #740:    Windows VRAM reservation (SetVideoMemoryReservation) for 3-12 GB GPUs
           7. PR #716:    256 MiB non-sparse RT positions fallback for <= 8 GiB GPUs
+          8. PR #752:    Dedicated 4 MiB geometry heaps on <= 10 GB GPUs (saves ~35-200 MB VRAM)
+          9. PR #751:    Keep DirectStorage workers at normal priority while waiting/holding scheduler lock
           "@ | Set-Content -Path "$out\BUILD-INFO.txt" -Encoding utf8
 
       - name: Upload artifact

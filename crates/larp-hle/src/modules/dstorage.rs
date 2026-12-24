@@ -824,14 +824,49 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The most logical processors on which bulk reads keep normal priority.
+#[cfg(any(windows, test))]
+const FEW_PROCESSORS: usize = 12;
+
+/// Whether a worker runs a bulk read (no streamed texture's, nor one of a high
+/// queue) below normal priority: `below` or `normal` as `LARP_DSTORAGE_PRIORITY`
+/// says, else only with more than [`FEW_PROCESSORS`]. With fewer, the title's
+/// threads leave no processor idle for long, and a thread below them gets its
+/// turn when one of them waits: the reads the world waits for came late.
+#[cfg(any(windows, test))]
+fn bulk_below_normal(value: Option<&str>, processors: usize) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("below") => true,
+        Some("normal") => false,
+        _ => processors > FEW_PROCESSORS,
+    }
+}
+
+/// This thread below normal priority until dropped. A worker is so only while
+/// it runs a bulk read: it waits for work, takes it and holds the scheduler's
+/// lock at normal priority. Below it, a worker woken for an urgent read would
+/// first have to get a processor from the title's threads, and one that lost
+/// its processor under the lock would hold up a `Submit` of the title's.
 #[cfg(windows)]
-#[inline(never)]
-fn set_worker_priority(foreground: bool) {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
-    let priority = if foreground { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+struct BelowNormal(());
+
+#[cfg(windows)]
+impl BelowNormal {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: a plain call for the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        Self(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BelowNormal {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        // SAFETY: as in `enter`.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+    }
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -840,7 +875,14 @@ fn work(scheduler: &'static Scheduler) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     Scratch::keep_as_worker();
     #[cfg(windows)]
-    set_worker_priority(false);
+    static BULK_BELOW: OnceLock<bool> = OnceLock::new();
+    #[cfg(windows)]
+    let bulk_below = *BULK_BELOW.get_or_init(|| {
+        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let below = bulk_below_normal(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(), processors);
+        tracing::info!(processors, bulk_below_normal = below, "dstorage: priority of bulk reads (LARP_DSTORAGE_PRIORITY)");
+        below
+    });
     #[cfg(windows)]
     static MIP_NORMAL_PRIO: OnceLock<bool> = OnceLock::new();
     #[cfg(windows)]
@@ -856,9 +898,7 @@ fn work(scheduler: &'static Scheduler) {
         #[cfg(windows)]
         let foreground = mip_normal_prio && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
         #[cfg(windows)]
-        if foreground {
-            set_worker_priority(true);
-        }
+        let below = (bulk_below && !foreground).then(BelowNormal::enter);
         let nvtex_served = if larp_gpu::nvtex_store::is_active()
             && let Some(Destination::Buffer(ref hold)) = job.into
         {
@@ -892,9 +932,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         #[cfg(windows)]
-        if foreground {
-            set_worker_priority(false);
-        }
+        drop(below);
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
@@ -2777,6 +2815,44 @@ mod queue_tests {
         assert_eq!(size_of::<AlignedHint>(), 8);
         assert_eq!((&raw const hint.0).addr() % 8, 0);
         assert_eq!(size_of::<FILE_IO_PRIORITY_HINT_INFO>(), 4);
+    }
+
+    #[test]
+    fn bulk_reads_go_below_normal_only_where_processors_are_to_spare() {
+        for few in [4, 8, 12] {
+            assert!(!bulk_below_normal(None, few), "{few} processors");
+            assert!(bulk_below_normal(Some("below"), few));
+        }
+        for many in [16, 20, 32] {
+            assert!(bulk_below_normal(None, many), "{many} processors");
+            assert!(!bulk_below_normal(Some(" Normal "), many));
+        }
+        assert!(bulk_below_normal(Some("other"), 16), "an unknown word is the default");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_is_back_at_normal_priority_after_a_bulk_read() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: a plain query of the calling thread.
+        let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        std::thread::spawn(move || {
+            {
+                let _below = BelowNormal::enter();
+                assert_eq!(now(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            assert_eq!(now(), THREAD_PRIORITY_NORMAL);
+            let failed = std::panic::catch_unwind(|| {
+                let _below = BelowNormal::enter();
+                panic!("a read that fails");
+            });
+            assert!(failed.is_err());
+            assert_eq!(now(), THREAD_PRIORITY_NORMAL, "also after a panic");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
