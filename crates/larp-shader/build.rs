@@ -16,6 +16,7 @@ const SOURCES: &[&str] = &[
     "emit/bitcode/lds_preload.rs",
     "emit/bitcode/load_vec.rs",
     "emit/bitcode/opt.rs",
+    "emit/bitcode/opt/amd_branches.rs",
     "emit/bitcode/opt/blackwell_reg.rs",
     "emit/bitcode/opt/bounded_loops.rs",
     "emit/bitcode/opt/cbv_remat.rs",
@@ -201,6 +202,7 @@ const DATA_SOURCES: &[&str] = &[
 const AUX_SOURCES: &[&str] = &[
     "emit/bitcode/cbuffer_rows.rs",
     "emit/buffer_tests.rs",
+    "emit/by_hash/sun_tile_tests.rs",
     "emit/by_hash/wide_tiles_tests.rs",
     "emit/execz_tests.rs",
     "emit/host.rs",

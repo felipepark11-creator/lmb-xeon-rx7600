@@ -88,6 +88,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
+    "LARP_AMD_PLAIN_BRANCHES",
     "LARP_BLACKWELL_REG_OPT",
     "LARP_BLACKWELL_REG_TABLE",
     "LARP_BOUNDED_LOOPS",
@@ -174,6 +175,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SUN_LEAF_LOD_SCALE",
     "LARP_SUN_LEAF_MIP0",
     "LARP_SUN_RR",
+    "LARP_SUN_TILE_PACK",
     "LARP_TILED_SHADOWS",
     "LARP_TILED_SHADOWS_OPEN",
     "LARP_TILE_ALLOC_PATCH",
@@ -261,7 +263,10 @@ fn normalize_switch_value(name: &str, raw_os: std::ffi::OsString, opt_active: &s
                 .then(|| b"1".to_vec())
         }
         // Default-ON switches disabled only by exact `"0"`.
-        "LARP_TILE_ALLOC_PATCH" | "LARP_TILE_BALANCE_CLAMP" => (raw == "0").then(|| b"0".to_vec()),
+        "LARP_AMD_PLAIN_BRANCHES"
+        | "LARP_SUN_TILE_PACK"
+        | "LARP_TILE_ALLOC_PATCH"
+        | "LARP_TILE_BALANCE_CLAMP" => (raw == "0").then(|| b"0".to_vec()),
         // `LARP_FLM3` defaults to `!W14-FINITE-LEGACY-MUL` (ON when `LARP_OPT_ACTIVE` leaves it off).
         "LARP_FLM3" => {
             if trimmed.is_empty() {

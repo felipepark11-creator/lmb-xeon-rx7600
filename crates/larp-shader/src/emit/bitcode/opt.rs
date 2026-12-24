@@ -43,9 +43,11 @@ pub(crate) use use_recompute::{RecomputeConfig, recompute_config};
 pub use blackwell_reg::{
     blackwell_cliff_table_entries, blackwell_reg_table_digest, with_blackwell_reg_table,
 };
+use amd_branches::AmdBranches;
 use super::pass::{PassConfig, Pipeline};
 use super::uniform_analysis::{Level, Scope, UniformAnalysis};
 
+mod amd_branches;
 mod blackwell_reg;
 mod bounded_loops;
 mod cbv_remat;
@@ -325,6 +327,19 @@ pub(super) struct Tree {
 impl Tree {
     pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
         dominates(&self.idom, a, b)
+    }
+
+    /// The deepest block dominating both `a` and `b` (both reached).
+    pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while self.rpo[a] > self.rpo[b] {
+                a = self.idom[a];
+            }
+            while self.rpo[b] > self.rpo[a] {
+                b = self.idom[b];
+            }
+        }
+        a
     }
 }
 
@@ -687,7 +702,21 @@ impl Module {
         self.run_passes(&PassConfig::resolve(passes), ctx);
     }
 
+    #[cfg(test)]
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        self.run_passes_with(
+            &PassConfig::resolve(passes),
+            &OptContext::default(),
+            branches,
+        );
+    }
+
     pub(crate) fn run_passes(&mut self, cfg: &PassConfig, ctx: &OptContext) {
+        let branches = AmdBranches::current();
+        self.run_passes_with(cfg, ctx, branches);
+    }
+
+    fn run_passes_with(&mut self, cfg: &PassConfig, ctx: &OptContext, branches: AmdBranches) {
         use hot4k::Plan;
         let plan = hot4k::plan(crate::emit::by_hash::current_hash());
         let passes = cfg.passes;
@@ -701,6 +730,7 @@ impl Module {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | BARRIERS | DOM_LOADS) != 0 {
             let mut licm_cheap: HashMap<usize, usize> = HashMap::default();
             let mut tree = None;
+            let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
             for _ in 0..6 {
                 #[cfg(test)]
                 if FRESH_TREES.get() {
@@ -715,6 +745,11 @@ impl Module {
                 if passes & WIDE != 0 && crate::emit::abi_wide_loads_enabled() {
                     changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
                 }
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                    tree = None;
+                }
                 if passes & FOLD != 0 {
                     changed |= p.run(self, "retype_float_phis", Self::retype_float_phis);
                     changed |= p.run(self, "simplify_select_trees", Self::simplify_select_trees);
@@ -728,6 +763,9 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     branched |= p.run(self, "prune", Self::prune);
+                    if branches == AmdBranches::Plain {
+                        changed |= p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+                    }
                     if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
@@ -829,6 +867,9 @@ impl Module {
                         break;
                     }
                 }
+            }
+            if branches == AmdBranches::Plain && passes & FOLD != 0 && !self.blocks.is_empty() {
+                p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
             }
             if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
                 p.run(self, "drop_dead", Self::drop_dead);
@@ -1001,6 +1042,9 @@ impl Module {
             if crate::emit::wavec_opt_enabled() {
                 p.run(self, "dedup_discards", Self::dedup_discards);
             }
+            if branches == AmdBranches::Plain && passes & FOLD != 0 {
+                p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
+            }
             p.run(self, "drop_dead", Self::drop_dead);
         }
         if passes & (DEAD | BARRIERS) != 0 {
@@ -1135,9 +1179,7 @@ impl Module {
                 }
             }
         }
-        if cleanup & DEAD != 0 {
-            self.drop_dead();
-        }
+        self.finish_control_flow(cleanup, AmdBranches::current());
         self.verify_after("cleanup");
     }
 

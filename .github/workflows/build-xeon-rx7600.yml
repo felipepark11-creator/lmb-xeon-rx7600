@@ -1,0 +1,113 @@
+name: Build LMB v0.8.1 (Xeon Haswell + AMD RX 7600)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+avx2,+fma,+bmi1,+bmi2,+lzcnt,+movbe,+popcnt"
+  CFLAGS: "/O2 /arch:AVX2"
+  CXXFLAGS: "/O2 /arch:AVX2"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Windows SDK dxc.exe and LLVM tools
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+                 Sort-Object FullName -Descending |
+                 Select-Object -First 1
+          if ($dxc) {
+            Write-Host "Found DXC: $($dxc.FullName)"
+            "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\clang-cl.exe") {
+            Write-Host "Found LLVM at $llvmBin"
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Install Rust toolchain (1.98.1)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "lmb-081-xeon-rx7600-dist"
+
+      - name: Run unit tests for all applied AMD & VRAM patches
+        shell: pwsh
+        run: |
+          $tests = @(
+            @("larp-shader", "--lib", "amd_branches"),
+            @("larp-shader", "--lib", "sun_tile_tests"),
+            @("larp-shader", "--lib", "own_lanes_lie_in_bodies"),
+            @("larp-shader", "--lib", "wave64_dpp16_row_mask_uses_console_lane_in_halves_mode"),
+            @("larp-shader", "--test", "reflection_fade_noise"),
+            @("larp-gpu", "--lib", "atomic_slot_pool_multiword_alloc_retries_unrelated_word_changes"),
+            @("larp-gpu", "--lib", "cardmem::reserve::tests"),
+            @("larp-gpu", "--lib", "pool_size_tests")
+          )
+          foreach ($t in $tests) {
+            Write-Host "=== cargo test -p $($t[0]) $($t[1]) $($t[2]) ==="
+            cargo test -p $t[0] $t[1] $t[2]
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build optimized larp.exe (Haswell AVX2/FMA/BMI2 + Fat LTO dist)
+        shell: pwsh
+        run: |
+          cargo build --profile dist -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package build artifact
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "lmb-0.8.1-xeon-rx7600"
+          New-Item -ItemType Directory -Force -Path "$out\bin" | Out-Null
+          Copy-Item "target\dist\larp.exe" -Destination "$out\bin\larp.exe" -Force
+          if (Test-Path "target\shader-replace") {
+            Copy-Item "target\shader-replace" -Destination "$out\bin\shader-replace" -Recurse -Force
+          }
+          $sha256 = (Get-FileHash "$out\bin\larp.exe" -Algorithm SHA256).Hash
+          $commit = (git rev-parse --short=12 HEAD).Trim()
+          @"
+          LarpMoreBetter v0.8.1 Custom Build - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
+          Commit:   $commit
+          Profile:  dist (Fat LTO, codegen-units=1)
+          Flags:    $env:RUSTFLAGS
+          C/C++:    $env:CFLAGS
+          SHA-256:  $sha256
+
+          Included audited patches:
+          1. Issue #594: AMD_PLAIN_BRANCHES + SUN_TILE_PACK (2f03a2df10503cef) + RDNA3 fold_ped_search
+          2. PR #459:    Glass reflection per-lane UV alpha test fix (6 reflection V-buffer shaders)
+          3. PR #552:    CS_GenerateMaterialMasks 256-frame fade noise (removes fixed grain)
+          4. PR #710:    Wave64 halves mode console_lane() fix for DPP16 row_mask on Wave32 GPUs
+          5. PR #678:    AtomicSlotPool multi-word CAS retry fix (removes spurious slot failures)
+          6. PR #740:    Windows VRAM reservation (SetVideoMemoryReservation) for 3-12 GB GPUs
+          7. PR #716:    256 MiB non-sparse RT positions fallback for <= 8 GiB GPUs
+          "@ | Set-Content -Path "$out\BUILD-INFO.txt" -Encoding utf8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lmb-0.8.1-xeon-rx7600
+          path: ${{ runner.temp }}\lmb-0.8.1-xeon-rx7600
+          retention-days: 30

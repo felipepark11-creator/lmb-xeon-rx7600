@@ -44,6 +44,84 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
+    // CS_GenerateMaterialMasks (f0c91b4d2578f5bf) picks, pixel by pixel, whether a surface
+    // gets its reflection: it fades the reflection out with roughness by comparing the fade
+    // with interleaved gradient noise. The noise moves with `frame & 7`, so a camera jitter
+    // whose cycle is a multiple of 8 frames always meets the same noise at one of its
+    // positions, and the fade stays on screen as fixed grain. These take the whole frame
+    // number instead. The program converts its low byte: the noise repeats after 256 frames.
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x32ac,
+        to: 0x32b0,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3368,
+        to: 0x336c,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3428,
+        to: 0x342c,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3690,
+        to: 0x3694,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x374c,
+        to: 0x3750,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x37fc,
+        to: 0x3800,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x39c8,
+        to: 0x39cc,
+        every_host: true,
+        words: &[0xBE94_0330], // s_mov_b32 s20, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3a84,
+        to: 0x3a88,
+        every_host: true,
+        words: &[0xBE94_0330], // s_mov_b32 s20, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3b34,
+        to: 0x3b38,
+        every_host: true,
+        words: &[0xBE84_0330], // s_mov_b32 s4, s48
+    },
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
     // still doubles coordinates.
