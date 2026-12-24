@@ -546,6 +546,13 @@ impl BatchHeap {
     }
 }
 
+fn sort_dedup_handles(handles: &[u64]) -> Vec<u64> {
+    let mut ordered = handles.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    ordered
+}
+
 pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
     if !crate::perf_flags::batch_remake() {
         for &handle in handles {
@@ -556,9 +563,16 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
     if handles.is_empty() {
         return;
     }
+    let ordered;
+    let iter_handles = if handles.len() > 1 {
+        ordered = sort_dedup_handles(handles);
+        ordered.as_slice()
+    } else {
+        handles
+    };
     let mut last: Option<BatchHeap> = None;
-    let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
-    for &handle in handles {
+    let mut batch = host::RemakeBatch::new(force_level_refresh, iter_handles.len());
+    for &handle in iter_handles {
         if !last.as_ref().is_some_and(|heap| heap.contains(handle)) {
             last = BatchHeap::resolve(handle);
         }
@@ -4134,4 +4148,12 @@ fn tls_arc_reuses_allocation_across_temporary_views_and_detaches_when_retained()
     assert_ne!(std::sync::Arc::as_ptr(r_ret), std::sync::Arc::as_ptr(r_next));
     assert_eq!(r_ret[0], 99);
     assert_eq!(r_next[0], 11);
+}
+
+#[cfg(test)]
+#[test]
+fn sort_dedup_handles_orders_ascending_and_removes_duplicates() {
+    assert_eq!(sort_dedup_handles(&[]), Vec::<u64>::new());
+    assert_eq!(sort_dedup_handles(&[42]), vec![42]);
+    assert_eq!(sort_dedup_handles(&[9, 3, 9, 1, 3, 7, 1]), vec![1, 3, 7, 9]);
 }

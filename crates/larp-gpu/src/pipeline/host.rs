@@ -18,6 +18,37 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use crate::host::host;
 
+/// The mesh program of the title's hanging cables. One of its pipelines asks
+/// for conservative rasterization with a pixel program that fades one level of
+/// detail into the next by discarding pixels in a pattern.
+const CABLES: &str = "38ad582f523fd7cf";
+
+/// Whether the pipeline of mesh program `mesh` is made without the
+/// conservative rasterization the title asks for. AMD RDNA 3 cards can hang in
+/// the cables' draws under AMD's Windows driver (`0x887A0005`/`0x887A0006`),
+/// and do not with this one flag off; far cables are then slightly thinner.
+/// Unset, for the cables on native Windows AMD alone; `LARP_MESH_CONSERVATIVE`
+/// `1` keeps the flag wherever the title asks for it, `0` leaves it out of
+/// every mesh pipeline on any card.
+fn without_conservative(asked: Option<&str>, amd_win: bool, mesh: &str) -> bool {
+    match asked {
+        Some("1") => false,
+        Some(_) => true,
+        None => amd_win && mesh.eq_ignore_ascii_case(CABLES),
+    }
+}
+
+/// `raster` with conservative rasterization off where `leave_out` and it asks
+/// for it, and what a blob's name then says more, so that neither pipeline
+/// takes the other's blob.
+fn mesh_raster(mut raster: D3D12_RASTERIZER_DESC, leave_out: bool) -> (D3D12_RASTERIZER_DESC, &'static str) {
+    if !leave_out || raster.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON {
+        return (raster, "");
+    }
+    raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    (raster, " conservative off")
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -2394,13 +2425,26 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
             });
         }
-        if mesh.is_some() {
+        if let Some(program) = mesh {
+            static ASKED: OnceLock<Option<&'static str>> = OnceLock::new();
+            let asked = *ASKED.get_or_init(|| larp_core::switch::word("LARP_MESH_CONSERVATIVE", &["0", "1"]));
+            let amd_win = host.is_amd() && !crate::host::on_wine();
+            let (raster, change) = mesh_raster(raster, without_conservative(asked, amd_win, &program.hash));
+            let mesh_state = if change.is_empty() {
+                std::borrow::Cow::Borrowed(state.as_str())
+            } else {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
+                );
+                std::borrow::Cow::Owned(format!("{state}{change}"))
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name_with_hdr_mode(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
-                &state,
+                &mesh_state,
                 hdr_layer,
                 hdr_mode,
             );
@@ -4294,6 +4338,40 @@ mod static_param_mask_tests {
         wrap.mark_rtas(64);
         wrap.mark(u32::MAX, false);
         assert_eq!((wrap.data, wrap.rtas), (1 << 63, 1 << 63));
+    }
+
+    #[test]
+    fn only_the_cables_on_amd_windows_lose_conservative_rasterization() {
+        use super::{CABLES, without_conservative};
+        const OTHER: &str = "0123456789abcdef";
+        let of = |asked| {
+            [(true, CABLES), (false, CABLES), (true, OTHER), (false, OTHER)]
+                .map(|(amd_win, mesh)| without_conservative(asked, amd_win, mesh))
+        };
+        assert_eq!(of(None), [true, false, false, false]);
+        assert_eq!(of(Some("1")), [false; 4]);
+        assert_eq!(of(Some("0")), [true; 4]);
+    }
+
+    #[test]
+    fn a_mesh_pipeline_without_the_flag_changes_nothing_else_and_has_its_own_name() {
+        use super::mesh_raster;
+        let title = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            DepthBias: 7,
+            ..Default::default()
+        };
+        assert_eq!(mesh_raster(title, false), (title, ""));
+        let (off, change) = mesh_raster(title, true);
+        assert_eq!(
+            off,
+            D3D12_RASTERIZER_DESC {
+                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+                ..title
+            }
+        );
+        assert_eq!(change, " conservative off");
+        assert_eq!(mesh_raster(off, true), (off, ""));
     }
 }
 

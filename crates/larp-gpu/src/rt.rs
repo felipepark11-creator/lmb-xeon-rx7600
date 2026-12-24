@@ -1559,6 +1559,19 @@ fn mark_bottom_dirty(at: u64) {
     }
 }
 
+fn mark_bottoms_dirty_batch(addrs: &[u64]) {
+    if addrs.is_empty() || !crate::perf_flags::rt_live_chunked() {
+        return;
+    }
+    let mut d = DIRTY_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !d.full_rebuild {
+        let buckets = d.buckets.get_or_insert_with(Default::default);
+        for &at in addrs {
+            buckets.insert(at >> LIVE_CHUNK_SHIFT);
+        }
+    }
+}
+
 struct ChunkHolds {
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
@@ -1586,10 +1599,46 @@ pub(super) enum LiveRanges {
     Chunked(#[allow(dead_code)] Vec<Arc<Vec<Arc<Range>>>>),
 }
 
+enum UniquePtrs {
+    Small(Vec<usize>),
+    Large(crate::host::FastSet<usize>),
+}
+
+impl UniquePtrs {
+    const PROMOTE_AT: usize = 16;
+
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    fn insert(&mut self, raw: usize) -> bool {
+        match self {
+            Self::Small(v) => {
+                if v.contains(&raw) {
+                    return false;
+                }
+                if v.len() < Self::PROMOTE_AT {
+                    v.push(raw);
+                    return true;
+                }
+                let mut set = crate::host::FastSet::default();
+                set.reserve(v.len() * 2 + 1);
+                for &x in v.iter() {
+                    set.insert(x);
+                }
+                set.insert(raw);
+                *self = Self::Large(set);
+                true
+            }
+            Self::Large(set) => set.insert(raw),
+        }
+    }
+}
+
 fn build_live_chunk<'a>(iter: impl Iterator<Item = (&'a u64, &'a Structure)>) -> Option<Arc<LiveChunk>> {
     let mut table: Vec<u64> = Vec::new();
     let mut offsets: Vec<u32> = Vec::new();
-    let mut seen_ptrs: Vec<usize> = Vec::new();
+    let mut seen_ptrs = UniquePtrs::new();
     let mut buffers: Vec<ID3D12Resource> = Vec::new();
     let mut leases: Vec<Arc<Lease>> = Vec::new();
     let mut spans: Vec<Arc<Span>> = Vec::new();
@@ -1611,8 +1660,7 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (&'a u64, &'a Structure)>) ->
             spans.push(x.clone());
         }
         let raw = r.resource.as_raw() as usize;
-        if !seen_ptrs.contains(&raw) {
-            seen_ptrs.push(raw);
+        if seen_ptrs.insert(raw) {
             buffers.push(r.resource.clone());
         }
     }
@@ -1628,6 +1676,13 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (&'a u64, &'a Structure)>) ->
     }))
 }
 
+fn select_spare_index(caps: impl Iterator<Item = u64>, need: u64, max_cap: u64) -> Option<usize> {
+    caps.enumerate()
+        .filter(|&(_, cap)| cap >= need && cap <= max_cap)
+        .min_by_key(|&(_, cap)| cap)
+        .map(|(i, _)| i)
+}
+
 fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usize) -> Option<(Arc<LiveBuffer>, u64)> {
     if !crate::perf_flags::rt_live_cache() {
         return None;
@@ -1636,12 +1691,7 @@ fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usi
     let max_cap = need.saturating_mul(4).max(256 << 10);
     let reused = {
         let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = spares
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.cap >= need && s.cap <= max_cap)
-            .min_by_key(|(_, s)| s.cap)
-            .map(|(i, _)| i);
+        let idx = select_spare_index(spares.iter().map(|s| s.cap), need, max_cap);
         idx.map(|i| spares.swap_remove(i))
     };
     let SpareLiveBuffer { resource, gpu, data, cap } = match reused {
@@ -1665,12 +1715,14 @@ fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usi
             std::ptr::write_bytes(data.add(offsets_at as usize), 0, 16);
         } else {
             let mut t_dst = data.cast::<u64>();
-            let mut o_dst = data.add(offsets_at as usize).cast::<u32>();
             for c in chunks.values() {
                 if !c.table.is_empty() {
                     std::ptr::copy_nonoverlapping(c.table.as_ptr(), t_dst, c.table.len());
                     t_dst = t_dst.add(c.table.len());
                 }
+            }
+            let mut o_dst = data.add(offsets_at as usize).cast::<u32>();
+            for c in chunks.values() {
                 if !c.offsets.is_empty() {
                     std::ptr::copy_nonoverlapping(c.offsets.as_ptr(), o_dst, c.offsets.len());
                     o_dst = o_dst.add(c.offsets.len());
@@ -1917,12 +1969,7 @@ pub(super) fn upload_live(table: &[u64], offsets: &[u32]) -> Option<(Arc<LiveBuf
     let max_cap = need.saturating_mul(4).max(256 << 10);
     let reused = {
         let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = spares
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.cap >= need && s.cap <= max_cap)
-            .min_by_key(|(_, s)| s.cap)
-            .map(|(i, _)| i);
+        let idx = select_spare_index(spares.iter().map(|s| s.cap), need, max_cap);
         idx.map(|i| spares.swap_remove(i))
     };
     let SpareLiveBuffer { resource, gpu, data, cap } = match reused {
@@ -4093,6 +4140,26 @@ static PENDING_COMPACT: Mutex<VecDeque<PendingCompact<Lease>>> = Mutex::new(VecD
 const COMPACT_STATIC_EVERY: u64 = 4;
 const COMPACT_STATIC_MAX_BYTES: u64 = 16 << 20;
 const COMPACT_STATIC_MAX_COUNT: usize = 64;
+const COMPACT_STATIC_RELAXED_EVERY: u64 = 16;
+const COMPACT_STATIC_RELAXED_MAX_BYTES: u64 = 4 << 20;
+const COMPACT_STATIC_RELAXED_MAX_COUNT: usize = 12;
+
+/// Selects static compaction cadence and per-pass budget based on DXGI VRAM headroom.
+/// When usage is comfortably below 80% of budget (e.g. 16 GB cards with >3 GB free),
+/// throttle cadence/batch size to cut main-thread `MAP.write()` stalls with zero visual change.
+fn static_compact_budget_for(figures: Option<crate::cardmem::Figures>) -> (u64, usize, u64) {
+    if let Some(f) = figures
+        && f.budget > 0
+        && f.used.saturating_mul(5) < f.budget.saturating_mul(4)
+    {
+        return (
+            COMPACT_STATIC_RELAXED_EVERY,
+            COMPACT_STATIC_RELAXED_MAX_COUNT,
+            COMPACT_STATIC_RELAXED_MAX_BYTES,
+        );
+    }
+    (COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_COUNT, COMPACT_STATIC_MAX_BYTES)
+}
 
 /// Candidate entry ready to be compacted: `(title_addr, old_lease, expected_record_id, compact_len)`.
 type ReadyCompact<L> = (u64, Arc<L>, u64, u64);
@@ -4141,8 +4208,25 @@ fn requeue_pending_back<L>(
     pending.extend(entries);
 }
 
+#[cfg(test)]
 fn partition_pending_compactions<L>(
     pending: &mut VecDeque<PendingCompact<L>>,
+    source_size: impl Fn(&L) -> u64,
+    classify: impl FnMut(u64, &Arc<L>, u64) -> CompactEligibility,
+) -> (Vec<ReadyCompact<L>>, VecDeque<PendingCompact<L>>) {
+    partition_pending_compactions_with_cap(
+        pending,
+        COMPACT_STATIC_MAX_COUNT,
+        COMPACT_STATIC_MAX_BYTES,
+        source_size,
+        classify,
+    )
+}
+
+fn partition_pending_compactions_with_cap<L>(
+    pending: &mut VecDeque<PendingCompact<L>>,
+    max_count: usize,
+    max_bytes: u64,
     source_size: impl Fn(&L) -> u64,
     mut classify: impl FnMut(u64, &Arc<L>, u64) -> CompactEligibility,
 ) -> (Vec<ReadyCompact<L>>, VecDeque<PendingCompact<L>>) {
@@ -4163,7 +4247,7 @@ fn partition_pending_compactions<L>(
                 if size > COMPACT_STATIC_MAX_BYTES {
                     continue;
                 }
-                if out.len() < COMPACT_STATIC_MAX_COUNT && size <= COMPACT_STATIC_MAX_BYTES - bytes {
+                if out.len() < max_count && size <= max_bytes.saturating_sub(bytes) {
                     bytes += size;
                     out.push((at, old_lease, expected_record_id, compact_len));
                 } else {
@@ -4324,6 +4408,8 @@ fn commit_static_compactions(entries: Vec<CompactCopy<Lease>>) {
     let mut deferred_requeue: Vec<PendingCompact<Lease>> = Vec::new();
     // A published destination can be removed while its copy is still in flight.
     let mut kept: Vec<_> = entries.iter().map(|(_, _, _, dest)| dest.clone()).collect();
+    let mut dirty_addrs: Vec<u64> = Vec::with_capacity(entries.len());
+    let mut any_swapped = false;
     {
         let mut m = map();
         let _ = apply_compact_entries(
@@ -4349,7 +4435,7 @@ fn commit_static_compactions(entries: Vec<CompactCopy<Lease>>) {
                     s.compacted = None;
                     s.updated = None;
                     s.struct_gen = next_struct_gen();
-                    mark_bottom_dirty(at);
+                    dirty_addrs.push(at);
                     (CompactCommitOutcome::Swapped, prev)
                 } else if !s.top && !s.submitted.load(Ordering::Acquire) {
                     (CompactCommitOutcome::RequeueProvisional, Some(new_lease))
@@ -4358,13 +4444,17 @@ fn commit_static_compactions(entries: Vec<CompactCopy<Lease>>) {
                 }
             },
             |_| {
-                BOTTOMS.fetch_add(1, Ordering::Release);
+                any_swapped = true;
             },
             |provisional| {
                 deferred_requeue = provisional;
             },
             |leases| kept.extend(leases),
         );
+        if any_swapped {
+            mark_bottoms_dirty_batch(&dirty_addrs);
+            BOTTOMS.fetch_add(1, Ordering::Release);
+        }
     }
     if !deferred_requeue.is_empty() {
         requeue_pending_back(&PENDING_COMPACT, deferred_requeue);
@@ -4432,17 +4522,30 @@ pub(crate) struct StaticCompactions {
 
 #[inline(never)]
 pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
-    if !own_compaction() || !crate::host::started().is_multiple_of(COMPACT_STATIC_EVERY) {
+    if !own_compaction() {
         return None;
     }
-    plan_ready_static_compactions(crate::host::finished())
+    let (every, max_count, max_bytes) = static_compact_budget_for(crate::cardmem::figures_readonly(false));
+    if !crate::host::started().is_multiple_of(every) {
+        return None;
+    }
+    plan_ready_static_compactions_with_cap(crate::host::finished(), max_count, max_bytes)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_ready_static_compactions(finished: u64) -> Option<StaticCompactions> {
+    plan_ready_static_compactions_with_cap(finished, COMPACT_STATIC_MAX_COUNT, COMPACT_STATIC_MAX_BYTES)
+}
+
+fn plan_ready_static_compactions_with_cap(
+    finished: u64,
+    max_count: usize,
+    max_bytes: u64,
+) -> Option<StaticCompactions> {
     let ready = take_ready_compactions(&PENDING_COMPACT, |pending| {
         let map = map_read();
         let m = map.as_ref()?;
-        Some(partition_pending_compactions(pending, |lease| lease.len, |at, old_lease, generation| {
+        Some(partition_pending_compactions_with_cap(pending, max_count, max_bytes, |lease| lease.len, |at, old_lease, generation| {
             let Some(s) = m.get(&at) else {
                 return CompactEligibility::Discard;
             };
@@ -11071,6 +11174,79 @@ mod live_parts_tests {
             assert_eq!(ready.len(), expected);
             assert_eq!(rest.len(), leases.len() - expected);
         }
+    }
+
+    #[test]
+    fn static_compact_budget_throttles_below_eighty_percent_and_defers_mid_sized() {
+        use super::{
+            COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_BYTES, COMPACT_STATIC_MAX_COUNT,
+            COMPACT_STATIC_RELAXED_EVERY, COMPACT_STATIC_RELAXED_MAX_BYTES,
+            COMPACT_STATIC_RELAXED_MAX_COUNT, CompactEligibility,
+            partition_pending_compactions_with_cap, static_compact_budget_for,
+        };
+        use crate::cardmem::Figures;
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        let fig = |used, budget| Figures { budget, system: budget, used, non_local: [0, 0] };
+        assert_eq!(
+            static_compact_budget_for(None),
+            (COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_COUNT, COMPACT_STATIC_MAX_BYTES)
+        );
+        assert_eq!(
+            static_compact_budget_for(Some(fig(0, 0))),
+            (COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_COUNT, COMPACT_STATIC_MAX_BYTES)
+        );
+        assert_eq!(
+            static_compact_budget_for(Some(fig(80, 100))),
+            (COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_COUNT, COMPACT_STATIC_MAX_BYTES)
+        );
+        assert_eq!(
+            static_compact_budget_for(Some(fig(79, 100))),
+            (COMPACT_STATIC_RELAXED_EVERY, COMPACT_STATIC_RELAXED_MAX_COUNT, COMPACT_STATIC_RELAXED_MAX_BYTES)
+        );
+
+        let mid = Arc::new(6u64 << 20);
+        let huge = Arc::new(17u64 << 20);
+        let small: Vec<_> = (0..16).map(|_| Arc::new(256u64 << 10)).collect();
+        let mut pending = VecDeque::new();
+        pending.push_back((1, Arc::downgrade(&mid), 1));
+        pending.push_back((2, Arc::downgrade(&huge), 1));
+        for (i, l) in small.iter().enumerate() {
+            pending.push_back((10 + i as u64, Arc::downgrade(l), 1));
+        }
+        let (ready, kept) = partition_pending_compactions_with_cap(
+            &mut pending,
+            COMPACT_STATIC_RELAXED_MAX_COUNT,
+            COMPACT_STATIC_RELAXED_MAX_BYTES,
+            |s| *s,
+            |_, _, g| CompactEligibility::Ready(g, 1024),
+        );
+        assert_eq!(ready.len(), COMPACT_STATIC_RELAXED_MAX_COUNT);
+        assert!(ready.iter().all(|(at, ..)| *at >= 10));
+        // `mid` (6 MiB) is deferred (not discarded); `huge` (17 MiB) is discarded; 4 smalls deferred.
+        let kept_addrs: Vec<u64> = kept.iter().map(|(at, ..)| *at).collect();
+        assert!(kept_addrs.contains(&1));
+        assert!(!kept_addrs.contains(&2));
+        assert_eq!(kept_addrs.len(), 5);
+    }
+
+    #[test]
+    fn unique_ptrs_dedups_before_and_across_hash_promotion() {
+        use super::UniquePtrs;
+        let mut u = UniquePtrs::new();
+        for i in 1..=UniquePtrs::PROMOTE_AT {
+            assert!(u.insert(i * 16));
+            assert!(!u.insert(i * 16));
+        }
+        assert!(matches!(u, UniquePtrs::Small(_)));
+        // Next distinct insert promotes to Large while preserving prior entries.
+        assert!(u.insert((UniquePtrs::PROMOTE_AT + 1) * 16));
+        assert!(matches!(u, UniquePtrs::Large(_)));
+        assert!(!u.insert(16));
+        assert!(!u.insert(UniquePtrs::PROMOTE_AT * 16));
+        assert!(!u.insert((UniquePtrs::PROMOTE_AT + 1) * 16));
+        assert!(u.insert((UniquePtrs::PROMOTE_AT + 2) * 16));
     }
 
     #[test]

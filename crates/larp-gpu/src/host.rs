@@ -2480,6 +2480,53 @@ pub(crate) fn disable_thread_power_throttling() {
 #[cfg(not(windows))]
 pub(crate) fn disable_thread_power_throttling() {}
 
+fn parse_bg_helper_below_normal(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline(never)]
+pub(crate) fn bg_helper_below_normal() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_bg_helper_below_normal(
+            std::env::var("LARP_BG_HELPER_BELOW_NORMAL").ok().as_deref(),
+        );
+        tracing::info!("perf: background helper thread priority below-normal (LARP_BG_HELPER_BELOW_NORMAL) on={on}");
+        on
+    })
+}
+
+#[cfg(windows)]
+#[inline(never)]
+pub(crate) fn set_bg_helper_priority(below_normal: bool) {
+    // SAFETY: plain call adjusting our own thread priority.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let prio = if below_normal {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
+#[cfg(not(windows))]
+#[inline(never)]
+pub(crate) fn set_bg_helper_priority(_below_normal: bool) {}
+
+pub(crate) fn lower_bg_helper_priority() {
+    if bg_helper_below_normal() {
+        set_bg_helper_priority(true);
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -11566,12 +11613,15 @@ impl Host {
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
+            let mut uploads = Vec::new();
+            let mut copies = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retire(send.upload);
+                    uploads.push(send.upload);
                 }
-                retire(send.copy);
+                copies.push(send.copy);
             }
+            retire((uploads, copies));
         }
         if owned.is_empty() {
             return;
@@ -11607,14 +11657,18 @@ impl Host {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut own_uploads = Vec::new();
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         for send in owned {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retire(send.upload);
+                own_uploads.push(send.upload);
             }
             held.push(send.copy);
+        }
+        if !own_uploads.is_empty() {
+            retire(own_uploads);
         }
         keep_small(number, (lease, list), held);
     }

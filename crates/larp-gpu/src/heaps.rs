@@ -345,16 +345,128 @@ impl Heap {
     }
 }
 
+/// How soon after a heap of a kind went another one's making says that it
+/// should have stayed (`LARP_HEAP_KEEP`, adapted from `clancy-larp`).
+const REMADE_WITHIN_MS: u64 = 30_000;
+/// How long a kind keeps its empty heaps after that; extended on the next remake.
+const KEEP_FOR_MS: u64 = 120_000;
+/// Minimum empty heaps a churning kind retains while memory headroom allows.
+const KEPT_EMPTY: usize = 2;
+/// Whether a kind may keep an extra empty heap, indexed by `usize::from(on_card)`.
+static SECOND_KEPT: [AtomicBool; 2] = [const { AtomicBool::new(true) }; 2];
+
+fn second_kept(on_card: bool) -> &'static AtomicBool {
+    &SECOND_KEPT[usize::from(on_card)]
+}
+
+/// Whether heaps that were remade soon after release are kept (`LARP_HEAP_KEEP`, default ON).
+fn keeps_remade() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::flag_on_default_on(std::env::var("LARP_HEAP_KEEP").ok().as_deref());
+        tracing::info!(
+            on,
+            "placed buffers: an empty heap of a kind whose heaps are made again soon after release is kept (LARP_HEAP_KEEP)"
+        );
+        on
+    })
+}
+
+/// Why a heap was released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    Second = 0,
+    Quiet = 1,
+    Asked = 2,
+}
+
+/// Per-kind heap creation/release churn tracker (times from `crate::host::now_ms`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Churn {
+    made: u64,
+    released: [u64; 3],
+    remade: u64,
+    last_release: Option<u64>,
+    keep_until: u64,
+}
+
+impl Churn {
+    const NEW: Churn = Churn { made: 0, released: [0; 3], remade: 0, last_release: None, keep_until: 0 };
+
+    fn made(&mut self, now: u64) {
+        self.made += 1;
+        if self.last_release.is_some_and(|at| now.saturating_sub(at) <= REMADE_WITHIN_MS) {
+            self.remade += 1;
+            self.keep_until = now.saturating_add(KEEP_FOR_MS);
+        }
+    }
+
+    fn released(&mut self, now: u64, why: Gone) {
+        self.released[why as usize] += 1;
+        self.last_release = Some(now);
+    }
+
+    fn keeps(&self, on: bool, now: u64) -> bool {
+        on && now < self.keep_until
+    }
+}
+
+/// Empty heaps retained by a kind: scales `base_spares` up to [`KEPT_EMPTY`] while
+/// the kind is actively churning and memory headroom allows.
+fn empties_held(base_spares: usize, keeps: bool, second: bool) -> usize {
+    if keeps && second { base_spares.max(KEPT_EMPTY) } else { base_spares }
+}
+
+const CHURN_SAID_EVERY: u64 = 60;
+
+fn say_churn() {
+    static SWEEPS: AtomicU64 = AtomicU64::new(0);
+    if !(SWEEPS.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(CHURN_SAID_EVERY) {
+        return;
+    }
+    let all_kinds = [
+        (Kind::Card, "card"),
+        (Kind::CardSlabs, "card slabs"),
+        (Kind::CardTiles, "card tiles"),
+        (Kind::CardRtTiles, "card rt tiles"),
+        (Kind::CardGeomTiles, "card geom tiles"),
+        (Kind::Upload, "upload"),
+        (Kind::ReadBack, "read back"),
+        (Kind::Shared, "shared"),
+    ];
+    let said: Vec<String> = all_kinds
+        .iter()
+        .filter_map(|&(kind, name)| {
+            let p = pool(kind);
+            if p.churn.made == 0 {
+                return None;
+            }
+            let held = p.heaps.iter().flatten().count();
+            let empty = p.heaps.iter().flatten().filter(|h| h.empty()).count();
+            let c = p.churn;
+            let [second, quiet, asked] = c.released;
+            Some(format!(
+                "{name} {held} held ({empty} empty), {} made, {} remade soon, {second} second/{quiet} quiet/{asked} asked",
+                c.made, c.remade
+            ))
+        })
+        .collect();
+    if !said.is_empty() {
+        tracing::info!("placed buffers: heaps since the start: {}", said.join("; "));
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     refused_at: Option<Instant>,
+    churn: Churn,
 }
 
 type Pools = [Mutex<Pool>; KIND_COUNT];
 
 const fn empty_pools() -> Pools {
-    [const { Mutex::new(Pool { heaps: Vec::new(), refused_at: None }) }; KIND_COUNT]
+    [const { Mutex::new(Pool { heaps: Vec::new(), refused_at: None, churn: Churn::NEW }) }; KIND_COUNT]
 }
 
 static POOLS: Pools = empty_pools();
@@ -609,6 +721,7 @@ fn take_with_commit_retry(
     let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None, ledgered };
     let mut pool = lock_pool(table, kind);
     pool.refused_at = None;
+    pool.churn.made(crate::host::now_ms());
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -634,7 +747,9 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     let card = kind.on_card();
     let immediate = card || PC_RELEASE_IMMEDIATELY.load(Ordering::Relaxed) || pc_empty_hold().is_zero();
-    let spares = kind.spares(dedicated());
+    let base_spares = kind.spares(dedicated());
+    let keep = keeps_remade();
+    let now_ms = crate::host::now_ms();
     let released = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
@@ -655,9 +770,11 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if is_empty {
             h.empty_since = Some(std::time::Instant::now());
         }
+        let held = empties_held(base_spares, pool.churn.keeps(keep, now_ms), second_kept(card).load(Ordering::Relaxed));
         let other_empty =
             || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count();
-        if immediate && is_empty && other_empty() >= spares {
+        if immediate && is_empty && other_empty() >= held {
+            pool.churn.released(now_ms, Gone::Second);
             pool.heaps[heap].take()
         } else {
             None
@@ -787,17 +904,24 @@ impl PcPressure {
 /// proactive high-tier trims and OOM commit-refusal recovery.
 pub(crate) fn drain_empty_card_heaps(keep: usize) -> u64 {
     let now = Instant::now();
+    let now_ms = crate::host::now_ms();
     let mut released = Vec::new();
     for kind in CARD_KINDS {
         let mut heaps = Vec::new();
-        trim_card_slots(
-            &mut pool(kind).heaps,
-            keep,
-            now,
-            Duration::ZERO,
-            |h| (h.empty(), h.empty_since),
-            &mut heaps,
-        );
+        {
+            let mut p = pool(kind);
+            trim_card_slots(
+                &mut p.heaps,
+                keep,
+                now,
+                Duration::ZERO,
+                |h| (h.empty(), h.empty_since),
+                &mut heaps,
+            );
+            for _ in 0..heaps.len() {
+                p.churn.released(now_ms, Gone::Asked);
+            }
+        }
         released.extend(heaps.into_iter().map(|heap| (kind, heap)));
     }
     let mut bytes = 0u64;
@@ -830,6 +954,11 @@ fn trim_idle_at(
     };
     let idle_hold = pc_empty_hold();
     let card_limit = card_limit();
+    let keep = keeps_remade();
+    let now_ms = crate::host::now_ms();
+    second_kept(true).store(card_limit != Some(0), Ordering::Relaxed);
+    second_kept(false).store(pressure_hold.is_none(), Ordering::Relaxed);
+    say_churn();
     if pressure_hold.is_none() && idle_hold.is_zero() && card_limit.is_none() {
         return;
     }
@@ -838,16 +967,33 @@ fn trim_idle_at(
         let hold = pressure_hold.map_or(idle_hold, |hold| hold.min(idle_hold));
         for kind in PC_KINDS {
             let mut heaps = Vec::new();
-            trim_card_slots(&mut pool(kind).heaps, 1, now, hold,
-                |h| (h.empty(), h.empty_since), &mut heaps);
+            {
+                let mut p = pool(kind);
+                let keep_n = empties_held(1, p.churn.keeps(keep, now_ms), pressure_hold.is_none());
+                trim_card_slots(&mut p.heaps, keep_n, now, hold, |h| (h.empty(), h.empty_since), &mut heaps);
+                for _ in 0..heaps.len() {
+                    p.churn.released(now_ms, Gone::Quiet);
+                }
+            }
             released.extend(heaps.into_iter().map(|heap| (kind, heap)));
         }
     }
-    if let Some(keep) = card_limit {
+    if let Some(keep_lim) = card_limit {
         for kind in CARD_KINDS {
             let mut heaps = Vec::new();
-            trim_card_slots(&mut pool(kind).heaps, keep.min(kind.spares(dedicated)),
-                now, card_empty_hold(), |h| (h.empty(), h.empty_since), &mut heaps);
+            {
+                let mut p = pool(kind);
+                let base = keep_lim.min(kind.spares(dedicated));
+                let keep_n = if keep_lim == 0 {
+                    0
+                } else {
+                    empties_held(base, p.churn.keeps(keep, now_ms), true)
+                };
+                trim_card_slots(&mut p.heaps, keep_n, now, card_empty_hold(), |h| (h.empty(), h.empty_since), &mut heaps);
+                for _ in 0..heaps.len() {
+                    p.churn.released(now_ms, Gone::Quiet);
+                }
+            }
             released.extend(heaps.into_iter().map(|heap| (kind, heap)));
         }
     }
@@ -1712,6 +1858,34 @@ mod lifetime_heap_tests {
         assert_eq!(Kind::CardGeomTiles.spares(eight) as u64 * GEOMETRY_TILES_HEAP, 16 << 20);
         assert_eq!(Kind::CardGeomTiles.spares(six), 0);
         assert_eq!(Kind::CardGeomTiles.spares(16 << 30), 0);
+    }
+
+    #[test]
+    fn a_kind_keeps_its_empty_heap_once_one_is_made_soon_after_another_went() {
+        let mut c = Churn::NEW;
+        c.made(10);
+        assert!(!c.keeps(true, 10));
+        c.released(1_000, Gone::Second);
+        assert!(!c.keeps(true, 1_000));
+        c.made(1_000 + REMADE_WITHIN_MS + 1);
+        assert!(!c.keeps(true, 1_000 + REMADE_WITHIN_MS + 1));
+        c.released(100_000, Gone::Quiet);
+        c.made(100_000 + REMADE_WITHIN_MS);
+        let from = 100_000 + REMADE_WITHIN_MS;
+        assert!(c.keeps(true, from) && c.keeps(true, from + KEEP_FOR_MS - 1));
+        assert!(!c.keeps(true, from + KEEP_FOR_MS));
+        assert!(!c.keeps(false, from));
+        assert_eq!((c.made, c.released, c.remade), (3, [1, 1, 0], 1));
+    }
+
+    #[test]
+    fn empties_held_scales_base_spares_only_while_keeping_with_headroom() {
+        assert_eq!(empties_held(0, true, true), KEPT_EMPTY);
+        assert_eq!(empties_held(1, true, true), KEPT_EMPTY);
+        assert_eq!(empties_held(4, true, true), 4);
+        assert_eq!(empties_held(1, true, false), 1);
+        assert_eq!(empties_held(1, false, true), 1);
+        assert_eq!(empties_held(0, false, false), 0);
     }
 
     #[test]

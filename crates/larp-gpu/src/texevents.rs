@@ -1345,6 +1345,7 @@ impl Shard {
 
     fn run(&self) {
         crate::host::frame_thread();
+        crate::host::lower_bg_helper_priority();
         loop {
             let late = self.pop();
             read_on_reader(&late, || read_late(&late, false));
@@ -3069,6 +3070,28 @@ pub(crate) fn due() -> Vec<u64> {
 /// the frame then, the slot and the texture.
 static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
+static LINGER_MIN_SUBMISSION: AtomicU64 = AtomicU64::new(u64::MAX);
+static LINGER_MIN_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn linger_watermarks(entries: impl IntoIterator<Item = (u64, u64)>) -> (u64, u64) {
+    let mut min_sub = u64::MAX;
+    let mut min_frame = u64::MAX;
+    for (number, since) in entries {
+        if number < min_sub {
+            min_sub = number;
+        }
+        let ready_frame = since.saturating_add(LINGER_FRAMES);
+        if ready_frame < min_frame {
+            min_frame = ready_frame;
+        }
+    }
+    (min_sub, min_frame)
+}
+
+#[inline]
+fn linger_may_expire(finished: u64, frame: u64, min_sub: u64, min_frame: u64) -> bool {
+    finished >= min_sub && frame >= min_frame
+}
 
 /// Frames a slot keeps a released texture: the title's own wait between a
 /// range's last view and its free (`g_frame_render_counter + 2`).
@@ -3086,8 +3109,12 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
-    LINGERING.fetch_add(1, Relaxed);
+    let since = crate::frame::current();
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((number, since, handle, hosted));
+    LINGER_MIN_SUBMISSION.fetch_min(number, std::sync::atomic::Ordering::Release);
+    LINGER_MIN_FRAME.fetch_min(since.saturating_add(LINGER_FRAMES), std::sync::atomic::Ordering::Release);
+    LINGERING.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -3098,10 +3125,18 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    if LINGERING.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    if !linger_may_expire(
+        finished,
+        frame,
+        LINGER_MIN_SUBMISSION.load(std::sync::atomic::Ordering::Acquire),
+        LINGER_MIN_FRAME.load(std::sync::atomic::Ordering::Acquire),
+    ) {
+        return Vec::new();
+    }
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -3123,12 +3158,15 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
                 i += 1;
             }
         }
+        let (min_sub, min_frame) = linger_watermarks(all.iter().map(|&(n, s, _, _)| (n, s)));
+        LINGER_MIN_SUBMISSION.store(min_sub, std::sync::atomic::Ordering::Release);
+        LINGER_MIN_FRAME.store(min_frame, std::sync::atomic::Ordering::Release);
     }
     drop(holding);
     if over.is_empty() {
         return over;
     }
-    LINGERING.fetch_sub(over.len() as u64, Relaxed);
+    LINGERING.fetch_sub(over.len() as u64, std::sync::atomic::Ordering::Release);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
@@ -7322,4 +7360,17 @@ fn same_placed_record_promotes_live_and_staged_srvs_twice() {
             previous = Some(taken.index());
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn linger_watermarks_compute_exact_minimums_and_gate_early_out() {
+    assert_eq!(linger_watermarks([]), (u64::MAX, u64::MAX));
+    let (min_sub, min_frame) = linger_watermarks([(20, 10), (12, 15), (30, 8)]);
+    assert_eq!(min_sub, 12);
+    assert_eq!(min_frame, 8 + LINGER_FRAMES);
+    assert!(!linger_may_expire(11, 8 + LINGER_FRAMES, min_sub, min_frame));
+    assert!(!linger_may_expire(12, 7 + LINGER_FRAMES, min_sub, min_frame));
+    assert!(linger_may_expire(12, 8 + LINGER_FRAMES, min_sub, min_frame));
+    assert!(!linger_may_expire(u64::MAX - 1, u64::MAX - 1, u64::MAX, u64::MAX));
 }

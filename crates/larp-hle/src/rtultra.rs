@@ -10,8 +10,8 @@
 //! - **Experimental RT (`LARP_RT_EXPERIMENTAL=default|on|off`):** strictly opt-in; off when unset
 //!   or `default`/`auto` (always-on Q3/NaN/SR_DESTROY guards remain active); only `on`/`1`/`true`
 //!   enables Q2+/Q3 experimental RT.
-//! - **Live denoiser preset (`LARP_RT_ULTRA=auto|crisp|max|raw|rr|off`):** off when unset (always-on
-//!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr` opt into tuning.
+//! - **Live denoiser preset (`LARP_RT_ULTRA=auto|crisp|max|raw|rr|gi|off`):** off when unset (always-on
+//!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr`/`gi` opt into tuning.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
@@ -157,9 +157,25 @@ const RR_LIGHT: Tune = Tune {
     ls: STOCK_LS,
 };
 
-const NAMES: [&str; 5] = ["off", "crisp", "max", "raw", "auto"];
+/// Shorter history for global illumination and local shadows, so light and shadow trail less
+/// behind what moves. The rays stay the title's (`iters`, `batch`), and so do the reflections:
+/// [`apply_preset`] writes the GI and local shadow fields alone.
+/// Values by magomed8887-sys (larp-more-better-rdna2 230cd8d, GPL-3.0-or-later).
+const GI_FAST: Tune = Tune {
+    screen_hyst: 0.88,
+    screen_weight: 3.5,
+    hyst: [0.90, 0.85, 0.85],
+    ls: [0.90, 0.30, 0.80],
+    ..RR_LIGHT
+};
 
-/// Parses `LARP_RT_ULTRA`: 0 off/stock/keep (default when unset), 1 crisp, 2 max, 3 raw/rr, 4 auto (Crisp).
+/// [`GI_FAST`]'s preset number.
+const GI_ONLY: u32 = 5;
+
+const NAMES: [&str; 6] = ["off", "crisp", "max", "raw", "auto", "gi"];
+
+/// Parses `LARP_RT_ULTRA`: 0 off/stock/keep (default when unset), 1 crisp, 2 max, 3 raw/rr, 4 auto (Crisp),
+/// 5 gi (GI and local shadows only).
 pub(crate) fn parse_mode(value: Option<&str>) -> u32 {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         None | Some("") | Some("off" | "0" | "false" | "stock" | "keep") => 0,
@@ -167,8 +183,9 @@ pub(crate) fn parse_mode(value: Option<&str>) -> u32 {
         Some("crisp") => 1,
         Some("max") => 2,
         Some("raw" | "rr") => 3,
+        Some("gi") => GI_ONLY,
         Some(other) => {
-            tracing::warn!("LARP_RT_ULTRA={other}: expected auto, crisp, max, raw, rr, stock, keep, or off; leaving off");
+            tracing::warn!("LARP_RT_ULTRA={other}: expected auto, crisp, max, raw, rr, gi, stock, keep, or off; leaving off");
             0
         }
     }
@@ -652,6 +669,7 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
     match m {
         2 => (2, MAX),
         3 => (3, RAW),
+        GI_ONLY => (GI_ONLY, GI_FAST),
         _ => (1, CRISP),
     }
 }
@@ -707,6 +725,15 @@ unsafe fn read_stock_globals(base: usize) -> StockGlobals {
             batch: read(base, GI_BATCH),
             ls: [read(base, LS_BLEND), read(base, LS_BASE1), read(base, LS_BASE2)],
         }
+    }
+}
+
+/// Writes preset `which`: [`GI_ONLY`] leaves every reflection field alone.
+unsafe fn apply_preset(base: usize, which: u32, t: Tune) {
+    if which == GI_ONLY {
+        unsafe { tune_gi(base, t) }
+    } else {
+        unsafe { apply_tune(base, t) }
     }
 }
 
@@ -863,7 +890,7 @@ pub fn frame() {
     }
     match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising()) {
         Some((which, t)) => {
-            unsafe { apply_tune(base, t) };
+            unsafe { apply_preset(base, which, t) };
             if WROTE.swap(which, Relaxed) != which {
                 if q3_ready() {
                     unsafe { write_q3_row(base, false) };
@@ -875,6 +902,7 @@ pub fn frame() {
                         "max",
                         "raw (reflection denoisers off)",
                         "rr light (stock GI, short reflection history)",
+                        "gi (short GI and local shadow history, reflections untouched)",
                     ][which as usize],
                     auto_rr = (mode() == 0),
                     "RT Ultra: live denoiser preset applied"
@@ -947,6 +975,43 @@ mod tests {
         assert_eq!(parse_mode(Some("raw")), 3);
         assert_eq!(parse_mode(Some("rr")), 3);
         assert_eq!(tune_for_mode(3), (3, RAW));
+    }
+
+    #[test]
+    fn the_gi_preset_shortens_history_with_the_titles_rays_and_reflections() {
+        assert_eq!(parse_mode(Some(" GI ")), GI_ONLY);
+        assert_eq!(NAMES[GI_ONLY as usize], "gi");
+        let set = explicit_env_set(Some("gi"));
+        for rr in [RrDenoiser::Stock, RrDenoiser::Light, RrDenoiser::Raw] {
+            for active in [false, true] {
+                assert_eq!(effective_tune(GI_ONLY, set, rr, active), Some((GI_ONLY, GI_FAST)));
+            }
+        }
+
+        const LO: usize = 0x06B4_0000;
+        const LEN: usize = 0x2_0000;
+        // Every byte the title could hold is marked: what is not written still reads 0xab.
+        let mut mem = vec![0xabu8; LEN];
+        let base = (mem.as_mut_ptr() as usize).wrapping_sub(LO);
+        // The title's own values, those `stock_mismatches` checks before any tuning.
+        let (stock_iters, stock_batch) = (1i32, 8u32);
+        unsafe {
+            write(base, GI_ITERS, stock_iters);
+            write(base, GI_BATCH, stock_batch);
+            apply_preset(base, GI_ONLY, GI_FAST);
+            assert_eq!((read::<i32>(base, GI_ITERS), read::<u32>(base, GI_BATCH)), (stock_iters, stock_batch));
+            for (rva, stock) in [(GI_SCREEN_HYST, 0.995f32), (GI_HYST1, 0.995), (GI_HYST2, 0.95), (GI_HYST3, 0.95)] {
+                let now = read::<f32>(base, rva);
+                assert!((0.5..stock).contains(&now), "{rva:#x}: {now}");
+            }
+        }
+        let gi = [
+            GI_SCREEN_WEIGHT, GI_SCREEN_HYST, GI_HYST1, GI_HYST2, GI_HYST3, GI_ITERS, GI_BATCH, LS_BLEND, LS_BASE1, LS_BASE2,
+        ];
+        for rva in gi {
+            mem[rva - LO..rva - LO + 4].fill(0xab);
+        }
+        assert!(mem.iter().all(|&b| b == 0xab), "only GI and local shadow fields are written");
     }
 
     #[test]
