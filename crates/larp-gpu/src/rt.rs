@@ -1754,13 +1754,6 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (&'a u64, &'a Structure)>) ->
     }))
 }
 
-fn select_spare_index(caps: impl Iterator<Item = u64>, need: u64, max_cap: u64) -> Option<usize> {
-    caps.enumerate()
-        .filter(|&(_, cap)| cap >= need && cap <= max_cap)
-        .min_by_key(|&(_, cap)| cap)
-        .map(|(i, _)| i)
-}
-
 fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usize) -> Option<(Arc<LiveBuffer>, u64)> {
     if !crate::perf_flags::rt_live_cache() {
         return None;
