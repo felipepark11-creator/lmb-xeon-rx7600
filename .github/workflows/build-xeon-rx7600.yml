@@ -105,26 +105,75 @@ jobs:
             @("larp", "--bin", "larp", "a_sleeper_is_woken_by_the_opening_and_not_by_the_clock"),
             @("larp", "--bin", "larp", "only_this_pool_is_scaled")
           )
-          foreach ($t in $tests) {
-            Write-Host "=== cargo test -p $($t[0]) $($t[1]) $($t[2]) ==="
-            if ($t.Count -eq 4) {
-              cargo test -p $t[0] $t[1] $t[2] $t[3]
-            } else {
-              cargo test -p $t[0] $t[1] $t[2]
+          function Invoke-CargoChecked([string[]]$CargoArgs) {
+            Write-Host "=== cargo $($CargoArgs -join ' ') ==="
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $out = & cargo @CargoArgs 2>&1
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            $lines = @($out | ForEach-Object { ("$_") -replace "$([char]27)\[[0-9;]*m", "" })
+            foreach ($l in $lines) { Write-Host $l }
+            if ($code -ne 0) {
+              $hitIdx = @()
+              for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match "(^error(\[|:)|FAILED|panicked at|fatal error|LNK\d+)") {
+                  $hitIdx += $i
+                }
+              }
+              $shown = 0
+              foreach ($idx in $hitIdx) {
+                if ($shown -ge 8) { break }
+                $end = [Math]::Min($idx + 4, $lines.Count - 1)
+                $snippet = ($lines[$idx..$end] | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }) -join " || "
+                Write-Host "::error::$snippet"
+                $shown++
+              }
+              if ($shown -eq 0) {
+                $tail = ($lines | Select-Object -Last 10 | ForEach-Object { $_.Trim() }) -join " || "
+                Write-Host "::error::Cargo failed ($code): $tail"
+              }
+              exit $code
             }
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "::error::Unit test failed: cargo test -p $($t -join ' ')"
-              exit $LASTEXITCODE
+          }
+          foreach ($t in $tests) {
+            if ($t.Count -eq 4) {
+              Invoke-CargoChecked @("test", "-p", $t[0], $t[1], $t[2], $t[3])
+            } else {
+              Invoke-CargoChecked @("test", "-p", $t[0], $t[1], $t[2])
             }
           }
 
       - name: Build optimized larp.exe (Haswell AVX2/FMA/BMI2 + Fat LTO dist)
         shell: pwsh
         run: |
-          cargo build --profile dist -p larp
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::cargo build --profile dist -p larp failed"
-            exit $LASTEXITCODE
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $out = & cargo build --profile dist -p larp 2>&1
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $lines = @($out | ForEach-Object { ("$_") -replace "$([char]27)\[[0-9;]*m", "" })
+          foreach ($l in $lines) { Write-Host $l }
+          if ($code -ne 0) {
+            $hitIdx = @()
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "(^error(\[|:)|FAILED|panicked at|fatal error|LNK\d+)") {
+                $hitIdx += $i
+              }
+            }
+            $shown = 0
+            foreach ($idx in $hitIdx) {
+              if ($shown -ge 8) { break }
+              $end = [Math]::Min($idx + 4, $lines.Count - 1)
+              $snippet = ($lines[$idx..$end] | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }) -join " || "
+              Write-Host "::error::$snippet"
+              $shown++
+            }
+            if ($shown -eq 0) {
+              $tail = ($lines | Select-Object -Last 10 | ForEach-Object { $_.Trim() }) -join " || "
+              Write-Host "::error::cargo build failed ($code): $tail"
+            }
+            exit $code
           }
 
       - name: Package build artifact
