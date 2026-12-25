@@ -112,14 +112,20 @@ jobs:
             } else {
               cargo test -p $t[0] $t[1] $t[2]
             }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Unit test failed: cargo test -p $($t -join ' ')"
+              exit $LASTEXITCODE
+            }
           }
 
       - name: Build optimized larp.exe (Haswell AVX2/FMA/BMI2 + Fat LTO dist)
         shell: pwsh
         run: |
           cargo build --profile dist -p larp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::cargo build --profile dist -p larp failed"
+            exit $LASTEXITCODE
+          }
 
       - name: Package build artifact
         shell: pwsh
