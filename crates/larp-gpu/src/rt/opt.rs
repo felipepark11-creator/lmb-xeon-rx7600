@@ -231,9 +231,45 @@ fn words_info(w: [u64; 3]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_I
     }
 }
 
-pub(super) fn prebuild_known(
+fn key_into_with_present(
+    k: &mut Vec<u64>,
     inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    stand_in_nonzero: bool,
+    transforms: impl IntoIterator<Item = usize>,
+    decodes: impl IntoIterator<Item = usize>,
+    positions: impl IntoIterator<Item = usize>,
+) -> bool {
+    if !key_into(k, inputs, geometries) {
+        return false;
+    }
+    if stand_in_nonzero && inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
+        for g in transforms {
+            if let Some(slot) = k.get_mut(2 + 4 * g) {
+                *slot |= 1 << 2;
+            }
+        }
+        for g in decodes {
+            if let Some(slot) = k.get_mut(2 + 4 * g) {
+                *slot |= 1 << 1;
+            }
+        }
+        for g in positions {
+            if let Some(slot) = k.get_mut(2 + 4 * g) {
+                *slot |= 1 << 0;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn prebuild_known_with_present(
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    stand_in_nonzero: bool,
+    transforms: impl IntoIterator<Item = usize>,
+    decodes: impl IntoIterator<Item = usize>,
+    positions: impl IntoIterator<Item = usize>,
     info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
 ) -> bool {
     if !switches().memo {
@@ -241,7 +277,7 @@ pub(super) fn prebuild_known(
     }
     let (known, pending) = KEY.with(|k| {
         let mut k = k.borrow_mut();
-        if !key_into(&mut k, inputs, geometries) {
+        if !key_into_with_present(&mut k, inputs, geometries, stand_in_nonzero, transforms, decodes, positions) {
             return (None, Pending::Nothing);
         }
         match MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get(&k)) {
@@ -256,6 +292,14 @@ pub(super) fn prebuild_known(
     MEMO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     *info = words_info(known);
     true
+}
+
+pub(super) fn prebuild_known(
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) -> bool {
+    prebuild_known_with_present(inputs, geometries, false, [], [], [], info)
 }
 
 pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
@@ -512,6 +556,69 @@ mod tests {
         assert!(key_into(&mut kc, &bottom(&c, 2), &c));
         assert_eq!(ka, kb);
         assert_ne!(ka, kc);
+    }
+
+    #[test]
+    fn key_into_with_present_matches_patched_geometry_clone() {
+        let stand_in = 0x1000_0000u64;
+        let base = vec![
+            triangles(0, 0, 0, 30, 90),
+            triangles(0x2000, 0, 0, 12, 36),
+            triangles(0, 0x3000, 0, 18, 54),
+        ];
+        let transforms = [0usize, 2];
+        let decodes = [1usize];
+        let positions = [0usize, 2];
+
+        let mut patched = base.clone();
+        for &g in &transforms {
+            patched[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for &g in &decodes {
+            patched[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for &g in &positions {
+            patched[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+
+        let mut k_expected = Vec::new();
+        let mut k_actual = Vec::new();
+        assert!(key_into(&mut k_expected, &bottom(&patched, 5), &patched));
+        assert!(key_into_with_present(
+            &mut k_actual,
+            &bottom(&base, 5),
+            &base,
+            true,
+            transforms,
+            decodes,
+            positions,
+        ));
+        assert_eq!(k_actual, k_expected);
+
+        // stand_in_nonzero = false leaves presence bits untouched.
+        assert!(key_into(&mut k_expected, &bottom(&base, 5), &base));
+        assert!(key_into_with_present(
+            &mut k_actual,
+            &bottom(&base, 5),
+            &base,
+            false,
+            transforms,
+            decodes,
+            positions,
+        ));
+        assert_eq!(k_actual, k_expected);
+
+        // TOP_LEVEL inputs ignore geometry indices cleanly.
+        let top = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(1),
+            NumDescs: 4,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: stand_in },
+        };
+        assert!(key_into(&mut k_expected, &top, &[]));
+        assert!(key_into_with_present(&mut k_actual, &top, &[], true, [0], [0], [0]));
+        assert_eq!(k_actual, k_expected);
     }
 
     #[test]

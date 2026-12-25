@@ -191,9 +191,17 @@ struct Upscaler {
 }
 
 impl Upscaler {
-    fn record(&mut self, requested: bool, dispatch: impl FnOnce(&mut ffx::Context, bool) -> u32) -> (u32, bool) {
+    /// `removed`: the host device is gone. The runtime is then not called: it
+    /// passes AMD's driver an object the removed device did not make, and the
+    /// driver reads through the null.
+    fn record(
+        &mut self,
+        removed: bool,
+        requested: bool,
+        dispatch: impl FnOnce(&mut ffx::Context, bool) -> u32,
+    ) -> (u32, bool) {
         let reset = requested || self.gap;
-        let result = dispatch(&mut self.handle, reset);
+        let result = if removed { ffx::ERROR } else { dispatch(&mut self.handle, reset) };
         self.gap = result != ffx::OK;
         (result, reset)
     }
@@ -557,7 +565,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
             crate::barriers::flush(list);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            result = Some(context.record(title.reset != 0 || force_reset_gen != 0, |handle, reset| {
+            result = Some(context.record(ffx::device_removed(), title.reset != 0 || force_reset_gen != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 list.foreign(|| unsafe { (api.dispatch)(handle, &d.header) })
@@ -674,7 +682,7 @@ mod tests {
 
     fn test_step(runtime: &Runtime, requested: bool, result: u32) -> bool {
         let mut observed = None;
-        let (code, reset) = runtime.context.lock().unwrap().record(requested, |_, flag| {
+        let (code, reset) = runtime.context.lock().unwrap().record(false, requested, |_, flag| {
             observed = Some(flag);
             result
         });
@@ -706,6 +714,20 @@ mod tests {
         assert!(test_step(&ctx, true, ffx::ERROR));
         assert!(test_step(&ctx, false, ffx::OK));
         assert!(!test_step(&ctx, false, ffx::OK));
+    }
+
+    #[test]
+    fn a_removed_device_is_not_dispatched_on() {
+        let ctx = test_runtime();
+        let mut called = false;
+        let (code, _) = ctx.context.lock().unwrap().record(true, false, |_, _| {
+            called = true;
+            ffx::OK
+        });
+        assert!(!called, "the runtime was called on a removed device");
+        assert_eq!(code, ffx::ERROR);
+        // The skipped dispatch is a gap like any other failed one.
+        assert!(test_step(&ctx, false, ffx::OK));
     }
 
     #[test]

@@ -101,9 +101,33 @@ struct Region {
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 
+#[inline(always)]
 fn seqlock_on() -> bool {
+    #[cfg(test)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return crate::perf_flags::env_bool_default_on(&ON, "LARP_REGIONS_SEQLOCK", "lock-free region lookups");
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::AtomicU8;
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        match STATE.load(Relaxed) {
+            2 => true,
+            1 => false,
+            _ => seqlock_on_init(&STATE),
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn seqlock_on_init(state: &std::sync::atomic::AtomicU8) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool_default_on(&ON, "LARP_REGIONS_SEQLOCK", "lock-free region lookups")
+    let on = crate::perf_flags::env_bool_default_on(&ON, "LARP_REGIONS_SEQLOCK", "lock-free region lookups");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 const SNAPSHOT_CAP: usize = 128;

@@ -131,6 +131,7 @@ pub fn hooked() {
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
+#[inline(always)]
 pub fn on() -> bool {
     HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }

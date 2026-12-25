@@ -709,8 +709,20 @@ pub(super) fn failed(p: &Pending) -> bool {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-#[inline(never)]
+#[inline]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Prewarming can publish a result before the first draw. That draw must
+    // still record demand, including for a failed or quad-mask pipeline.
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(result) = p.made.get()
+    {
+        return result.as_ref();
+    }
+    request_or_wait(p)
+}
+
+#[inline(never)]
+fn request_or_wait(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if first_ask(p, frame) {
         if let Some(base) = &p.base {
@@ -1849,6 +1861,7 @@ fn progress() {
                     super::start_post_warmup();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    super::shed_late_dxil();
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -4219,6 +4232,18 @@ mod tests {
             rr_raw: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn prewarmed_result_records_first_ask_once_even_if_creation_failed() {
+        let p = pending("mesh", "0000000000001234");
+        assert!(p.made.set(None).is_ok());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert!(ready(&p).is_none());
+        let frame = p.asked.load(Ordering::Relaxed);
+        assert_ne!(frame, u64::MAX);
+        assert!(ready(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), frame);
     }
 
     #[test]

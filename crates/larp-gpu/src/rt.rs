@@ -844,13 +844,20 @@ fn buffer_in(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str, kind: 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransientPoolKind {
+    SrvDecay,
+    Uav,
+    CachedIb,
+}
+
 /// Reusable transient UAV buffer pooled across RT recording calls (`LARP_RT_TRANSIENT_POOL`).
 /// Returned to its spare pool on drop (after the GPU list holding it resets).
 struct PooledUav {
     resource: Option<ID3D12Resource>,
     gpu: u64,
     cap: u64,
-    srv_decay: bool,
+    kind: TransientPoolKind,
     poolable: bool,
 }
 // SAFETY: D3D12 resources are free-threaded; returned to pool only after GPU completion.
@@ -875,8 +882,28 @@ unsafe impl Send for SpareUav {}
 
 const TRANSIENT_SPARES_MAX: usize = 32;
 const TRANSIENT_SPARES_MAX_BYTES: u64 = 64 << 20;
+const CACHED_IB_SPARES_MAX: usize = 128;
+const CACHED_IB_SPARES_MAX_BYTES: u64 = 32 << 20;
 static TRANSIENT_SRV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
 static TRANSIENT_UAV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
+static CACHED_IB_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn select_spare_index(caps: impl Iterator<Item = u64>, need: u64, max_cap: u64) -> Option<usize> {
+    caps.enumerate()
+        .filter(|&(_, cap)| cap >= need && cap <= max_cap)
+        .min_by_key(|&(_, cap)| cap)
+        .map(|(i, _)| i)
+}
+
+impl TransientPoolKind {
+    fn pool_and_limits(self) -> (&'static Mutex<(Vec<SpareUav>, u64)>, usize, u64) {
+        match self {
+            TransientPoolKind::SrvDecay => (&TRANSIENT_SRV_SPARES, TRANSIENT_SPARES_MAX, TRANSIENT_SPARES_MAX_BYTES),
+            TransientPoolKind::Uav => (&TRANSIENT_UAV_SPARES, TRANSIENT_SPARES_MAX, TRANSIENT_SPARES_MAX_BYTES),
+            TransientPoolKind::CachedIb => (&CACHED_IB_SPARES, CACHED_IB_SPARES_MAX, CACHED_IB_SPARES_MAX_BYTES),
+        }
+    }
+}
 
 impl Drop for PooledUav {
     fn drop(&mut self) {
@@ -885,10 +912,10 @@ impl Drop for PooledUav {
             drop(resource);
             return;
         }
-        let pool = if self.srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
+        let (pool, max_count, max_bytes) = self.kind.pool_and_limits();
         let excess = {
             let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if g.0.len() < TRANSIENT_SPARES_MAX && g.1.saturating_add(self.cap) <= TRANSIENT_SPARES_MAX_BYTES {
+            if g.0.len() < max_count && g.1.saturating_add(self.cap) <= max_bytes {
                 g.1 += self.cap;
                 g.0.push(SpareUav { resource, gpu: self.gpu, cap: self.cap });
                 None
@@ -900,28 +927,19 @@ impl Drop for PooledUav {
     }
 }
 
-/// Acquires a transient GPU buffer for RT instances, decoded inputs (`srv_decay = true`,
-/// transitions `UAV -> NON_PIXEL_SHADER_RESOURCE` and decays to `COMMON` after execute),
-/// or build scratch (`srv_decay = false`, remains `UNORDERED_ACCESS`).
-fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<PooledUav> {
+fn take_pooled_uav(size: u64, kind: TransientPoolKind, what: &'static str) -> Option<PooledUav> {
     let need = size.max(256).next_multiple_of(256);
     if !crate::perf_flags::rt_transient_pool() {
         let res = buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
         // SAFETY: live buffer.
         let gpu = unsafe { res.GetGPUVirtualAddress() };
-        return Some(PooledUav { resource: Some(res), gpu, cap: need, srv_decay, poolable: false });
+        return Some(PooledUav { resource: Some(res), gpu, cap: need, kind, poolable: false });
     }
     let max_cap = need.saturating_mul(4).max(256 << 10);
-    let pool = if srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
+    let (pool, _, _) = kind.pool_and_limits();
     let reused = {
         let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = g
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.cap >= need && s.cap <= max_cap)
-            .min_by_key(|(_, s)| s.cap)
-            .map(|(i, _)| i);
+        let idx = select_spare_index(g.0.iter().map(|s| s.cap), need, max_cap);
         idx.map(|i| {
             let s = g.0.swap_remove(i);
             g.1 = g.1.saturating_sub(s.cap);
@@ -929,15 +947,26 @@ fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<
         })
     };
     if let Some(s) = reused {
-        return Some(PooledUav { resource: Some(s.resource), gpu: s.gpu, cap: s.cap, srv_decay, poolable: true });
+        return Some(PooledUav { resource: Some(s.resource), gpu: s.gpu, cap: s.cap, kind, poolable: true });
     }
     let poolable = need <= (32 << 20);
     let cap = if poolable { need.next_power_of_two().max(64 << 10) } else { need };
-    let initial = if srv_decay { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    let initial = match kind {
+        TransientPoolKind::SrvDecay | TransientPoolKind::CachedIb => D3D12_RESOURCE_STATE_COMMON,
+        TransientPoolKind::Uav => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    };
     let res = buffer(cap, initial, what)?;
     // SAFETY: live buffer.
     let gpu = unsafe { res.GetGPUVirtualAddress() };
-    Some(PooledUav { resource: Some(res), gpu, cap, srv_decay, poolable })
+    Some(PooledUav { resource: Some(res), gpu, cap, kind, poolable })
+}
+
+/// Acquires a transient GPU buffer for RT instances, decoded inputs (`srv_decay = true`,
+/// transitions `UAV -> NON_PIXEL_SHADER_RESOURCE` and decays to `COMMON` after execute),
+/// or build scratch (`srv_decay = false`, remains `UNORDERED_ACCESS`).
+fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<PooledUav> {
+    let kind = if srv_decay { TransientPoolKind::SrvDecay } else { TransientPoolKind::Uav };
+    take_pooled_uav(size, kind, what)
 }
 
 // ---- counts ----
@@ -1182,7 +1211,7 @@ struct DecodedIbKey {
 
 /// Decoded format-53 index buffers cached across `ALLOW_UPDATE` -> `PERFORM_UPDATE` builds.
 struct CachedDecodedIbs {
-    resource: ID3D12Resource,
+    buffer: PooledUav,
     gpu: u64,
     entries: Vec<(DecodedIbKey, u64)>,
 }
@@ -1430,12 +1459,61 @@ impl Structure {
 /// zero until the card has written it. Held by the structures whose sizes it has (read at a
 /// compaction copy) and by the list that writes it.
 struct PostBuild {
-    resource: ID3D12Resource,
+    resource: Option<ID3D12Resource>,
     data: *mut u8,
+    gpu: u64,
+    cap: u64,
+    poolable: bool,
     /// Set after the signal behind the owned BLAS build commands succeeds.
     producer: OnceLock<QueueFence>,
     /// Submission that made these compacted-size qwords visible.
     compact_seen_at: AtomicU64,
+}
+
+impl PostBuild {
+    #[inline]
+    fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("PostBuild live until drop")
+    }
+
+    #[inline]
+    fn gpu(&self) -> u64 {
+        self.gpu
+    }
+}
+
+struct SparePostBuild {
+    resource: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: D3D12 resources are free-threaded; spare buffers are idle and only re-issued after GPU completion.
+unsafe impl Send for SparePostBuild {}
+
+const POST_BUILD_SPARES_MAX: usize = 128;
+const POST_BUILD_SPARES_MAX_BYTES: u64 = 16 << 20;
+static POST_BUILD_SPARES: Mutex<(Vec<SparePostBuild>, u64)> = Mutex::new((Vec::new(), 0));
+
+impl Drop for PostBuild {
+    fn drop(&mut self) {
+        let Some(resource) = self.resource.take() else { return };
+        if !self.poolable {
+            drop(resource);
+            return;
+        }
+        let excess = {
+            let mut g = POST_BUILD_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.len() < POST_BUILD_SPARES_MAX && g.1.saturating_add(self.cap) <= POST_BUILD_SPARES_MAX_BYTES {
+                g.1 += self.cap;
+                g.0.push(SparePostBuild { resource, data: self.data, gpu: self.gpu, cap: self.cap });
+                None
+            } else {
+                Some(resource)
+            }
+        };
+        drop(excess);
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -2571,10 +2649,18 @@ impl Slabs {
 fn drain_idle_rt_spares() -> (Vec<ID3D12Resource>, u64) {
     let mut released = Vec::new();
     let mut bytes = 0u64;
-    for pool in [&TRANSIENT_SRV_SPARES, &TRANSIENT_UAV_SPARES] {
+    for pool in [&TRANSIENT_SRV_SPARES, &TRANSIENT_UAV_SPARES, &CACHED_IB_SPARES] {
         let drained = {
             let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
             bytes = bytes.saturating_add(g.1);
+            g.1 = 0;
+            std::mem::take(&mut g.0)
+        };
+        released.extend(drained.into_iter().map(|s| s.resource));
+    }
+    {
+        let drained = {
+            let mut g = POST_BUILD_SPARES.lock().unwrap_or_else(|e| e.into_inner());
             g.1 = 0;
             std::mem::take(&mut g.0)
         };
@@ -5115,6 +5201,42 @@ fn size_job(ready: &Ready, job: &mut Job) {
 
 fn size_job_with(ready: &Ready, job: &mut Job, allow_ptlas: bool) {
     let stand_in = ready.empty_gpu;
+    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    let native = nvapi_triangles(&job.geometries);
+    let mut inputs = host_inputs_with(job.top, job.flags & !0x20, job.count, &job.geometries, instances, allow_ptlas);
+    let base_flags = inputs.Flags.0 as u32;
+    if native {
+        inputs.Flags.0 |= crate::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
+    }
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    if opt::prebuild_known_with_present(
+        &inputs,
+        &job.geometries,
+        stand_in != 0,
+        job.transforms.iter().map(|t| t.0),
+        job.decodes.iter().map(|d| d.0),
+        job.positions.iter().map(|p| p.0),
+        &mut info,
+    ) {
+        job.info = info;
+        return;
+    }
+    size_job_miss(ready, job, stand_in, instances, native, base_flags, allow_ptlas, info);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn size_job_miss(
+    ready: &Ready,
+    job: &mut Job,
+    stand_in: u64,
+    instances: u64,
+    native: bool,
+    base_flags: u32,
+    allow_ptlas: bool,
+    mut info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
@@ -5125,13 +5247,21 @@ fn size_job_with(ready: &Ready, job: &mut Job, allow_ptlas: bool) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs_with(job.top, job.flags & !0x20, job.count, &geometries, instances, allow_ptlas);
-    if let Some(info) = host_prebuild(ready, inputs, &geometries) {
-        job.info = info;
+    if native {
+        if !crate::nvapi::prebuild_blas_ex(&ready.device, base_flags, &geometries, &mut info)
+            || info.ResultDataMaxSizeInBytes == 0
+        {
+            tracing::warn!("NVAPI triangle BLAS prebuild refused");
+            mark_job_early_refused(job);
+            return;
+        }
     } else {
-        mark_job_early_refused(job);
+        // SAFETY: the geometry descriptions referenced by inputs live through the call.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
     }
+    opt::prebuild_asked(&info);
+    job.info = info;
 }
 
 thread_local! {
@@ -6301,7 +6431,7 @@ fn prepare_job_build_barriers(
             barriers.push(uav_barrier());
         }
         if let Some(p) = post {
-            barriers.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            barriers.push(transition(p.resource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
         if !barriers.is_empty() {
             // SAFETY: an open list; the post-build buffer is new, in the common state.
@@ -6349,7 +6479,9 @@ fn reuse_job_indices(l: &HostList, jobs: &mut [Job]) {
             for &(key, off) in &cached.entries {
                 job.geometries[key.geom].Anonymous.Triangles.IndexBuffer = cached.gpu + off;
             }
-            l.keep(&cached.resource);
+            if l.first(Arc::as_ptr(&cached) as usize) {
+                l.hold(Box::new(cached.clone()));
+            }
             job.decodes.clear();
             job.decode_keys.clear();
             job.cached_ibs = Some(cached);
@@ -6462,7 +6594,7 @@ fn decode_job_inputs(
         if ib_bytes == 0 || ib_bytes > 16 * 1024 * 1024 {
             continue;
         }
-        let Some(buf) = buffer(ib_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing cached decoded ibs") else {
+        let Some(buf) = take_pooled_uav(ib_bytes, TransientPoolKind::CachedIb, "ray tracing cached decoded ibs") else {
             continue;
         };
         if !pre_decode_ordered {
@@ -6476,8 +6608,7 @@ fn decode_job_inputs(
             ready.decode.bind(l);
             decode_bound = true;
         }
-        // SAFETY: a live buffer.
-        let base = unsafe { buf.GetGPUVirtualAddress() };
+        let base = buf.gpu;
         let mut at = 0u64;
         let mut entries = Vec::with_capacity(job.decodes.len());
         let decodes = std::mem::take(&mut job.decodes);
@@ -6496,9 +6627,12 @@ fn decode_job_inputs(
             at += decoded_indices(triangles);
             C[C_DECODED].fetch_add(1, Ordering::Relaxed);
         }
-        l.keep(&buf);
-        cached_ib_resources.push(buf.clone());
-        job.cached_ibs = Some(Arc::new(CachedDecodedIbs { resource: buf, gpu: base, entries }));
+        let cached = Arc::new(CachedDecodedIbs { buffer: buf, gpu: base, entries });
+        if l.first(Arc::as_ptr(&cached) as usize) {
+            l.hold(Box::new(cached.clone()));
+        }
+        cached_ib_resources.push(cached.buffer.resource().clone());
+        job.cached_ibs = Some(cached);
         *passes = true;
     }
     // Remaining decoded indices (non-updatable BLASes or fallback) and quantised positions
@@ -7486,12 +7620,12 @@ fn record_direct_job_builds(
     // the list holds them. Geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        let post_gpu = post.map_or(0, |p| p.gpu());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         let layer_scratch = scratch.map(|s| s.resource().clone());
         let mut segment: Option<Vec<ID3D12Resource>> = narrow_rt.then(Vec::new);
         let mut segment_has_top = false;
-        let post_resource = post.filter(|_| !lean).map(|p| p.resource.clone());
+        let post_resource = post.filter(|_| !lean).map(|p| p.resource().clone());
         for ((desc, k, slot), &(at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
@@ -7589,7 +7723,7 @@ fn record_direct_job_builds(
                 && let Some(p) = post
             {
                 barriers.push(transition(
-                    &p.resource,
+                    p.resource(),
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 ));
@@ -7831,15 +7965,56 @@ pub(crate) fn compaction_rejects() -> [u64; 3] {
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
+#[inline(never)]
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
+    let bytes = qwords.checked_mul(8)?;
+    let need = bytes.max(8);
+    let pooled = crate::perf_flags::rt_transient_pool();
+    if pooled {
+        let max_cap = need.saturating_mul(4).max(64 << 10);
+        let reused = {
+            let mut g = POST_BUILD_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = select_spare_index(g.0.iter().map(|s| s.cap), need, max_cap);
+            idx.map(|i| {
+                let s = g.0.swap_remove(i);
+                g.1 = g.1.saturating_sub(s.cap);
+                s
+            })
+        };
+        if let Some(s) = reused {
+            // SAFETY: persistent mapping of at least `s.cap >= bytes` bytes.
+            unsafe { std::ptr::write_bytes(s.data, 0, bytes as usize) };
+            return Some(Arc::new(PostBuild {
+                resource: Some(s.resource),
+                data: s.data,
+                gpu: s.gpu,
+                cap: s.cap,
+                poolable: true,
+                producer: OnceLock::new(),
+                compact_seen_at: AtomicU64::new(0),
+            }));
+        }
+    }
+    let poolable = pooled && need <= (1 << 20);
+    let cap = if poolable { need.next_power_of_two().max(64 << 10) } else { need };
+    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, cap).or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
     })?;
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data, producer: OnceLock::new(), compact_seen_at: AtomicU64::new(0) }))
+    // SAFETY: live buffer.
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    // SAFETY: the mapping of a buffer of at least `bytes` bytes.
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    Some(Arc::new(PostBuild {
+        resource: Some(resource),
+        data,
+        gpu,
+        cap,
+        poolable,
+        producer: OnceLock::new(),
+        compact_seen_at: AtomicU64::new(0),
+    }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -7866,12 +8041,16 @@ fn give_sizes(
             // SAFETY: an open list; the buffer was written by this list's builds.
             unsafe {
                 l.list.ResourceBarrier(&[
-                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(post.resource(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     uav_barrier(),
                 ]);
             }
         }
-        l.keep(&post.resource);
+        // Hold the full Arc until GPU completion so `PostBuild::drop` only recycles
+        // the buffer after the list has finished and decayed back to COMMON.
+        if l.first(Arc::as_ptr(post) as usize) {
+            l.hold(Box::new(post.clone()));
+        }
     }
     let mut copied = false;
     let mut post_transitioned = !lazy_post;
@@ -7920,7 +8099,7 @@ fn give_sizes(
                 // already ordered builds.
                 unsafe {
                     l.list.ResourceBarrier(&[transition(
-                        &post.resource,
+                        post.resource(),
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
@@ -7931,7 +8110,7 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), post.resource(), 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
             copied = true;
         }
@@ -10743,6 +10922,16 @@ mod live_parts_tests {
         let (released, bytes) = super::drain_idle_rt_spares();
         assert_eq!(released.len(), 0);
         assert_eq!(bytes, 0);
+    }
+
+    #[test]
+    fn select_spare_index_picks_smallest_fit_within_cap() {
+        use super::select_spare_index;
+        assert_eq!(select_spare_index([].into_iter(), 64, 256), None);
+        assert_eq!(select_spare_index([32, 1024].into_iter(), 64, 256), None);
+        assert_eq!(select_spare_index([32, 256, 128, 64, 512].into_iter(), 64, 256), Some(3));
+        assert_eq!(select_spare_index([32, 256, 128, 512].into_iter(), 100, 256), Some(2));
+        assert_eq!(select_spare_index([32, 256, 257].into_iter(), 100, 256), Some(1));
     }
 
     #[test]

@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-static const UINT64 LARGE_CARD_VRAM = UINT64(19968) << 20;
+static const UINT64 LARGE_CARD_VRAM = UINT64(15360) << 20;
 static std::atomic<bool> large_card{false};
 
 static D3D12MA::ALLOCATION_FLAGS texheap_fit() {

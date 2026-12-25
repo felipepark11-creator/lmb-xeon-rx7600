@@ -148,7 +148,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -156,7 +156,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -821,9 +821,9 @@ pub(crate) struct State {
     byte_views: ByteViewsCache,
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables whose stage strips shifts or must materialize byte views,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// keyed by `(built_chunk, built_offset, table_plan_ptr, viewed_records_hash)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize, u64), (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -987,6 +987,8 @@ impl ListViews {
 struct HostInputViews {
     vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
     vertex_count: u8,
+    // Non-null candidates in the CPU array, including any retained tail.
+    vertex_slots: u32,
     index: Option<D3D12_INDEX_BUFFER_VIEW>,
 }
 
@@ -999,19 +1001,58 @@ impl Default for HostInputViews {
                 StrideInBytes: 0,
             }; 32],
             vertex_count: 0,
+            vertex_slots: 0,
             index: None,
         }
     }
 }
 
 impl HostInputViews {
+    /// Rebuild only the prefix the old IA call would send. Gaps in a
+    /// sparse layout must still be null; slots beyond the prefix survive.
+    #[inline]
+    fn update_vertex(
+        &mut self,
+        slots: u32,
+        mut resolve: impl FnMut(usize) -> D3D12_VERTEX_BUFFER_VIEW,
+    ) -> Option<&[D3D12_VERTEX_BUFFER_VIEW]> {
+        let count = (u32::BITS - slots.leading_zeros()) as usize;
+        let mut changed = count > usize::from(self.vertex_count);
+        if count == 0 {
+            return None;
+        }
+        // Clear holes left by earlier layouts, even after clear() invalidates
+        // the binding count. Other gaps are already zero in the CPU array.
+        let prefix = u32::MAX >> slots.leading_zeros();
+        let mut visit = slots | (self.vertex_slots & prefix);
+        self.vertex_slots = (self.vertex_slots & !prefix) | slots;
+        while visit != 0 {
+            let i = visit.trailing_zeros() as usize;
+            visit &= visit - 1;
+            let old = &mut self.vertex[i];
+            let next = if slots & (1 << i) != 0 { resolve(i) } else { D3D12_VERTEX_BUFFER_VIEW::default() };
+            if old.BufferLocation != next.BufferLocation
+                || old.SizeInBytes != next.SizeInBytes
+                || old.StrideInBytes != next.StrideInBytes
+            {
+                *old = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        self.vertex_count = count as u8;
+        Some(&self.vertex[..count])
+    }
+
     fn clear(&mut self) {
         self.vertex_count = 0;
         self.index = None;
     }
 }
 
-#[inline]
+#[cfg(test)]
 fn vertex_views_match(
     bound: &[D3D12_VERTEX_BUFFER_VIEW],
     bound_count: u8,
@@ -1086,7 +1127,7 @@ fn fast_bind_enabled() -> bool {
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
-/// rests on, beside the title's own set calls (which empty the note): the
+/// rests on, beside changes to views the pipeline actually reads: the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
 /// nothing set, and after the list's refreshes were emptied each copy is
 /// asked again), the count of changes and the frame the host copies were
@@ -2021,6 +2062,37 @@ fn static_view_table_layout(
             } else {
                 (declared, 0)
             }
+        }
+    }
+}
+
+// Only borrow thread-local storage when a table actually selects a byte
+// view. Keep it across the stage's tables, including early-return paths.
+thread_local! {
+    static SCRATCH_VIEWED: std::cell::Cell<Vec<(u32, ResourceType)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct SlotViews(Vec<(u32, ResourceType)>);
+
+impl SlotViews {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn push(&mut self, entry: (u32, ResourceType)) {
+        if self.0.capacity() == 0 {
+            self.0 = SCRATCH_VIEWED.take();
+        }
+        self.0.push(entry);
+    }
+}
+
+impl Drop for SlotViews {
+    fn drop(&mut self) {
+        if self.0.capacity() != 0 {
+            self.0.clear();
+            SCRATCH_VIEWED.set(std::mem::take(&mut self.0));
         }
     }
 }
@@ -4749,13 +4821,17 @@ fn note_legacy_elision(update: impl FnOnce(&mut v2_bind::Elisions)) {
 }
 
 impl Sent {
+    #[inline(always)]
     fn fast_mut(&mut self) -> Option<&mut v2_bind::FastSent> {
         if v2_bind::enabled() {
             #[cfg(test)]
             for point in &mut self.had {
                 point.iter_mut().for_each(|h| h.kind = 0);
             }
-            Some(self.fast.get_or_insert_with(|| Box::new(v2_bind::FastSent::new())))
+            if self.fast.is_none() {
+                self.init_fast();
+            }
+            self.fast.as_deref_mut()
         } else {
             #[cfg(test)]
             if let Some(fast) = self.fast.as_deref_mut() {
@@ -4763,6 +4839,12 @@ impl Sent {
             }
             None
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_fast(&mut self) {
+        self.fast = Some(Box::new(v2_bind::FastSent::new()));
     }
 
     /// A root signature was set at the bind point: none of its arguments is
@@ -5584,13 +5666,13 @@ impl State {
             changed = true;
         }
         let roots = self.roots(compute);
-        if !changed && roots.get(s) != Some(&Root::Table(handle)) {
-            changed = true;
+        // Check after consuming fill provenance: the same handle can name a
+        // freshly filled table. Only a genuinely unchanged root is redundant.
+        if !changed && roots.get(s) == Some(&Root::Table(handle)) {
+            return;
         }
         set(roots, slot, Root::Table(handle));
-        if changed {
-            self.bind_cache[ci].valid = false;
-        }
+        self.bind_cache[ci].valid = false;
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -5629,25 +5711,36 @@ impl State {
         }
     }
 
-    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
+    /// Preserve the recorded binding when the title replays identical views
+    /// or edits an unused slot. A different pipeline mask, refresh epoch,
+    /// frame or buffer generation still forces input_buffers to resolve it.
+    #[inline]
+    fn write_vertex_views(&mut self, start: u32, views: impl Iterator<Item = VertexView>) {
+        let active = self.input_vertex.map_or(0, |key| key.3);
+        for ((slot, old), view) in self.vertex.iter_mut().enumerate().skip(start as usize).zip(views) {
+            if *old != view {
+                *old = view;
+                if active & (1u32 << slot) != 0 {
+                    self.input_vertex = None;
+                }
             }
         }
     }
 
+    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.write_vertex_views(start, views.iter().copied());
+    }
+
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
-        }
+        self.write_vertex_views(start, std::iter::repeat_n(VertexView::default(), count as usize));
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -6219,41 +6312,26 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            let views = self.host_input.update_vertex(slots, |slot| {
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
-                    continue;
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
                 }
                 let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
                     whole = false;
-                    continue;
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
+                D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
-                };
-                self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
-            }
-            if count > 0
-                && !vertex_views_match(
-                    &self.host_input.vertex,
-                    self.host_input.vertex_count,
-                    &views[..count],
-                )
-            {
-                // SAFETY: an open list; the views name live host buffers.
-                unsafe {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
-                self.host_input.vertex[..count].copy_from_slice(&views[..count]);
-                self.host_input.vertex_count = count as u8;
+            });
+            if let Some(views) = views {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(views)) };
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -10567,7 +10645,8 @@ impl State {
         }
         let single_table_stage = plan.tables.len() == 1;
         let use_provenance = crate::perf_flags::store_provenance();
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut viewed = SlotViews::default();
+        let mut last_own_cache_key: Option<(usize, u64, usize, u64)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let writes = TableWrites::from_plan(table_plan, use_provenance);
@@ -10675,19 +10754,12 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            thread_local! {
-                static SCRATCH_VIEWED: std::cell::RefCell<Vec<(u32, ResourceType)>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let mut viewed = SCRATCH_VIEWED.with(|v| {
-                let mut v = v.take();
-                v.clear();
-                v
-            });
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
-            if takes_slots && !built.bytes.is_empty() {
+            viewed.clear();
+            if !built.bytes.is_empty() && (table_plan.every_slot || !table_plan.slot_bits.is_empty()) {
                 for &k in &built.bytes {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    if (table_plan.every_slot || slot) && reads.has(u32::from(k)) {
+                    let slot = table_plan.every_slot
+                        || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                    if slot && reads.has(u32::from(k)) {
                         if let Some(kind) = built
                             .at
                             .get(k as usize)
@@ -10700,6 +10772,7 @@ impl State {
                     }
                 }
             }
+            let viewed = viewed.0.as_slice();
             let strip_shifts = built.strip_shifts(inputs.packed_shifts);
             let own_cache_key = (cache_on
                 && cfg!(not(feature = "diagnostics"))
@@ -10709,14 +10782,32 @@ impl State {
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
                 && reach as usize <= len)
-                .then_some((b_chunk, b_offset, table_plan_ptr));
+                .then(|| {
+                    // An entry's word names its bytes' place, not their length or stride:
+                    // include each viewed entry's index and raw record words in the cache key.
+                    let mut hash = 0u64;
+                    let mix = |h: u64, w: u64| (h.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    for &(k, _) in viewed {
+                        hash = mix(hash, u64::from(k));
+                        if let Some(words) = built
+                            .at
+                            .get(k as usize)
+                            .and_then(|&pos| usize::from(pos).checked_sub(1))
+                            .and_then(|idx| built.records.get(idx).copied())
+                            .flatten()
+                        {
+                            for word in words {
+                                hash = mix(hash, word);
+                            }
+                        }
+                    }
+                    (b_chunk, b_offset, table_plan_ptr, hash)
+                });
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
             } else if let Some(key) = own_cache_key
                 && let Some(&(own_chunk, own_offset, own_len)) = self.own_table_cache.get(&key)
             {
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed {
                     slot,
                     source: Source::Table(at),
@@ -10773,9 +10864,8 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind) in &viewed {
+                for &(k, kind) in viewed {
                     let Some(word) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, writes.at(k, kind)) else {
-                        SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                         return None;
                     };
                     if let Some(w) = words.get_mut(start + k as usize) {
@@ -10785,7 +10875,6 @@ impl State {
                 if !inputs.packed_shifts {
                     strip_table_words_shifts(&mut words[start..]);
                 }
-                SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0, gpu: 0, room: 0 });
                 last_own_cache_key = own_cache_key;
             }
@@ -15651,19 +15740,30 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
-        self.owing.clear();
-        self.owing.resize(self.words.len().div_ceil(64), 0);
-        self.owed = 0;
+        let need = self.words.len().div_ceil(64);
+        if self.owing.len() == need {
+            self.owing.fill(0);
+        } else {
+            self.owing.clear();
+            self.owing.resize(need, 0);
+        }
+        let mut owed = 0u32;
+        let owing = self.owing.as_mut_slice();
         for &e in &self.entries {
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
+                let word = k >> 6;
+                if let Some(slot) = owing.get_mut(word) {
+                    *slot |= 1u64 << (k & 63);
+                }
+                owed += 1;
             }
         }
+        self.owed = owed;
     }
 
     /// Whether the entry at slot `k` of the table is owed.
+    #[inline(always)]
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
@@ -15761,8 +15861,15 @@ fn readable(
         return Some(Steady::Any);
     }
     let mut steady = None;
+    // Check staged buffer answer first: `KeptTarget::Buffer` and `KeptTarget::Texture`
+    // are mutually exclusive, so staged buffers skip `Taken::texture()` and `placed_texture()`.
+    let staged_answer = staged.and_then(crate::descriptor::stage::Taken::answer);
     // A texture view's resolution, kept by its staged view.
-    let kept = staged.and_then(crate::descriptor::stage::Taken::texture);
+    let kept = if staged_answer.is_some() {
+        None
+    } else {
+        staged.and_then(crate::descriptor::stage::Taken::texture)
+    };
     #[cfg(feature = "diagnostics")]
     if let Some(kept) = kept {
         use crate::descriptor::host::texture_check;
@@ -15770,18 +15877,22 @@ fn readable(
         texture_check::compare(view, kept);
     }
     let fresh_placed;
-    let placed = match kept {
-        Some(kept) => kept.placed.as_deref(),
-        None => {
-            fresh_placed = crate::descriptor::host::placed_texture(view);
-            fresh_placed.as_ref()
+    let placed = if staged_answer.is_some() {
+        None
+    } else {
+        match kept {
+            Some(kept) => kept.placed.as_deref(),
+            None => {
+                fresh_placed = crate::descriptor::host::placed_texture(view);
+                fresh_placed.as_ref()
+            }
         }
     };
     let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     let fresh;
-    let copy = match staged.and_then(crate::descriptor::stage::Taken::answer) {
+    let copy = match staged_answer {
         Some((resolved, _stamp, _range)) => {
             #[cfg(feature = "diagnostics")]
             {
@@ -15868,6 +15979,10 @@ fn readable(
                 }
             }
         }
+        // Resolved buffer views never have a texture host side: skip TextureSide::of().
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(found, 1);
+        return steady;
     }
     #[cfg(feature = "diagnostics")]
     if found == drawstat::OTHER && view.is_buffer() {
@@ -16870,6 +16985,29 @@ mod tests {
     }
 
     #[test]
+    fn repeated_table_root_preserves_cache_only_without_refill_or_replacement() {
+        let mut state = State::default();
+        for compute in [false, true] {
+            let i = usize::from(compute);
+            state.set_table_noted(compute, 3, 100, Some(17));
+            state.bind_cache[i].valid = true;
+            state.table_slots[i][3].used = false;
+            state.set_table_noted(compute, 3, 100, None);
+            assert!(state.bind_cache[i].valid && state.table_slots[i][3].used);
+
+            state.table_slots[i][3].built.made = true;
+            state.set_table_noted(compute, 3, 100, Some(18));
+            assert!(!state.bind_cache[i].valid);
+            assert!(state.table_slots[i][3].built.prior && !state.table_slots[i][3].built.made);
+            state.set_view(compute, 3, 200, 64);
+            state.bind_cache[i].valid = true;
+            state.set_table_noted(compute, 3, 100, None);
+            assert!(!state.bind_cache[i].valid);
+            assert_eq!(state.roots(compute)[3], Root::Table(100));
+        }
+    }
+
+    #[test]
     fn persistent_tables_direct_array_and_overflow_drain_active_slots() {
         let mut tables = PersistentTables::default();
         let mut pool = Vec::new();
@@ -16888,6 +17026,24 @@ mod tests {
             assert!(tables.get(idx).is_none());
         }
         assert!(!pool.is_empty());
+    }
+
+    #[test]
+    fn slot_views_are_lazy_and_never_carry_entries_between_tables_or_stages() {
+        let mut a = SlotViews::default();
+        a.clear();
+        assert_eq!(a.0.capacity(), 0);
+        a.push((65, ResourceType::Uav));
+        let ptr = a.0.as_ptr();
+        a.clear();
+        a.push((1, ResourceType::Cbv));
+        assert_eq!(a.0, [(1, ResourceType::Cbv)]);
+        assert_eq!(a.0.as_ptr(), ptr);
+        drop(a);
+        let mut b = SlotViews::default();
+        b.push((0, ResourceType::Uav));
+        assert_eq!(b.0.as_ptr(), ptr);
+        assert_eq!(b.0, [(0, ResourceType::Uav)]);
     }
 
     #[test]
@@ -16940,6 +17096,92 @@ mod tests {
                 assert_eq!(old, new);
             }
         }
+    }
+
+    #[test]
+    fn in_place_vertex_updates_match_full_array_rebuild() {
+        let mut old = HostInputViews::default();
+        let mut new = HostInputViews::default();
+        let mut seed = 0x42u32;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i % 31 == 0 {
+                old.clear();
+                new.clear();
+            }
+            let mask = [0, 1, 0b101, 0x80000001, u32::MAX, seed, seed & 15][i % 7];
+            let view = |slot: usize| {
+                if (slot + i) % 5 == 0 {
+                    return D3D12_VERTEX_BUFFER_VIEW::default();
+                }
+                D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: 256 * (slot as u64 + 1),
+                    SizeInBytes: 64 + (i % 3) as u32,
+                    StrideInBytes: 4 + (i % 2) as u32,
+                }
+            };
+            for _ in 0..2 {
+                let mut full = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                let mut count = 0;
+                for (slot, dst) in full.iter_mut().enumerate() {
+                    if mask & (1 << slot) != 0 {
+                        *dst = view(slot);
+                        count = slot + 1;
+                    }
+                }
+                let emit = count != 0 && !vertex_views_match(&old.vertex, old.vertex_count, &full[..count]);
+                let mut seen = 0u32;
+                let got = new.update_vertex(mask, |slot| {
+                    seen |= 1 << slot;
+                    view(slot)
+                });
+                assert_eq!(seen, mask);
+                assert_eq!(got.is_some(), emit);
+                if let Some(sent) = got {
+                    assert_eq!(sent.len(), count);
+                    assert!(vertex_views_match(&full, count as u8, sent));
+                    old.vertex[..count].copy_from_slice(&full[..count]);
+                    old.vertex_count = count as u8;
+                }
+                assert_eq!(new.vertex_count, old.vertex_count);
+                assert!(vertex_views_match(&new.vertex, 32, &old.vertex));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_input_writes_only_invalidate_views_read_by_the_recorded_layout() {
+        let mut state = State::default();
+        let v = VertexView { address: 4096, size: 64, stride: 16 };
+        let index = IndexView { address: 8192, size: 128, format: 57 };
+        state.set_vertex_buffers(30, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        let vertex_key = Some(((1, 2), 3, 4, 1 << 31));
+        let index_key = Some(((1, 2), 3, 4, 0));
+        state.input_vertex = vertex_key;
+        state.input_index = index_key;
+        state.set_vertex_buffers(31, &[v, v]);
+        state.set_index_buffer(Some(&index));
+        state.clear_vertex_buffers(30, 1);
+        assert_eq!(state.vertex[30], VertexView::default());
+        assert_eq!(state.input_vertex, vertex_key);
+        assert_eq!(state.input_index, index_key);
+        for next in [
+            VertexView { stride: 32, ..v }, VertexView { size: 96, ..v }, VertexView { address: 4097, ..v },
+        ] {
+            state.set_vertex_buffers(31, &[next]);
+            assert_eq!(state.input_vertex, None);
+            state.set_vertex_buffers(31, &[v]);
+            state.input_vertex = vertex_key;
+        }
+        state.clear_vertex_buffers(31, 2);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, index_key);
+        state.set_index_buffer(Some(&IndexView { format: 42, ..index }));
+        assert_eq!(state.input_index, None);
+        state.input_index = index_key;
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
     }
 
     #[test]

@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod loading_cap;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -1285,6 +1287,7 @@ extern "system" fn present(
             );
         }
     }
+    let mut displayed = false;
     if let Some(plane) = all.get(base)
         && plane.count > 0
         && !plane.resources.is_null()
@@ -1309,10 +1312,9 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
+        displayed = shown.is_some();
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
     }
     // Kick next frame's ahead-of-frame view-heap pass AFTER `host.present()` so
     // `larp-heap-ahead` never competes with Present / DLSS FG evaluation or
@@ -1327,6 +1329,11 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
+    // Present has released the swap-chain and queue locks. Do not hold
+    // back heap preparation, frame callbacks or driver compilation.
+    if displayed {
+        loading_cap::after_present();
+    }
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was

@@ -760,6 +760,12 @@ impl Hosted {
         })
     }
 
+    /// As one whose copy the card finished long ago.
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self) {
+        self.sent.store(1, Relaxed);
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
@@ -4306,6 +4312,36 @@ mod own_write_tests {
     }
 
     #[test]
+    fn drain_keeps_pending_reads_visible_and_rechecks_new_arrivals() {
+        let mut q = Queue::default();
+        let mut unread = Vec::new();
+        assert!(q.drain_ready(&mut unread).is_none());
+        assert_eq!(q.epoch, 0);
+        let first = q.own_write(1, &Hosted::for_test(0), &shape(), true).unwrap();
+        assert!(first.begin_read(false));
+        q.bytes = 16;
+        q.mirrors.push(9);
+        q.remakes.push(11);
+        assert!(q.drain_ready(&mut unread).is_none());
+        assert_eq!((q.epoch, q.bytes, q.uploads.len(), unread.len()), (0, 16, 1, 1));
+        assert!(Arc::ptr_eq(&first, &unread.pop().unwrap()));
+        drop_for_release(&first.state, &first.settled);
+        let next = q.own_write(2, &Hosted::for_test(0), &shape(), true).unwrap();
+        assert!(q.drain_ready(&mut unread).is_none());
+        assert_eq!(unread.len(), 1);
+        assert!(Arc::ptr_eq(&next, &unread.pop().unwrap()));
+        *next.state() = Bytes::Read(None, 16);
+        let (pending, drained) = q.drain_ready(&mut unread).unwrap();
+        assert_eq!((pending.len(), q.epoch, q.bytes), (2, 1, 0));
+        assert!(Arc::ptr_eq(&first, &pending[0].late));
+        assert!(Arc::ptr_eq(&next, &pending[1].late));
+        assert_eq!(drained.mirrors, [9]);
+        assert_eq!(drained.remakes, [11]);
+        assert!(q.drain_ready(&mut unread).is_none());
+        assert_eq!(q.epoch, 1);
+    }
+
+    #[test]
     fn release_before_dispatch_and_storage_switch_off() {
         // Isolate the global registry, queue and once-read environment.
         const CHILD: &str = "LARP_TEST_STORAGE_WRITE_CHILD";
@@ -5562,6 +5598,35 @@ pub(crate) struct Drained {
     pub(crate) remakes: Vec<u64>,
 }
 
+impl Queue {
+    /// Inspect and detach in the same critical section. Read and Dropped
+    /// cannot become Waiting again. A reader may still return to Waiting,
+    /// so leave the whole batch visible to release until all reads settle.
+    fn drain_ready(&mut self, unread: &mut Vec<Arc<Late>>) -> Option<(Vec<Pending>, Drained)> {
+        debug_assert!(unread.is_empty());
+        if self.uploads.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() && self.remakes.is_empty() {
+            return None;
+        }
+        for p in &self.uploads {
+            if matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading) {
+                unread.push(p.late.clone());
+            }
+        }
+        if !unread.is_empty() {
+            return None;
+        }
+        self.taken();
+        let pending = std::mem::take(&mut self.uploads);
+        let drained = Drained {
+            unbind: std::mem::take(&mut self.unbind),
+            uploads: Vec::new(),
+            mirrors: std::mem::take(&mut self.mirrors),
+            remakes: std::mem::take(&mut self.remakes),
+        };
+        Some((pending, drained))
+    }
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -5595,32 +5660,16 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mut mirrors, unbind, mut remakes) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+    let mut unread = Vec::new();
+    let (pending, Drained { unbind, mut uploads, mut mirrors, mut remakes }) = loop {
+        let batch = with_queue(|q| q.drain_ready(&mut unread));
+        if unread.is_empty() {
+            break batch?;
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
-                return Some(None);
-            }
-            q.taken();
-            Some(Some((
-                std::mem::take(&mut q.uploads),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
-            )))
-        });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        // No queue lock over detiling or waiting. Recheck the whole queue
+        // afterwards, including uploads appended while we were reading.
+        for late in unread.drain(..) {
+            read_late(&late, true);
         }
     };
     add(DRAINS, 1);
@@ -5633,7 +5682,7 @@ pub(crate) fn take() -> Option<Drained> {
     } else {
         distinct_handles(&mut mirrors, Some(&mut remakes));
     }
-    let mut uploads = Vec::with_capacity(pending.len());
+    uploads.reserve(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
     for p in pending {

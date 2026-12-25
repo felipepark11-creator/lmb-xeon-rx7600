@@ -76,11 +76,42 @@ jobs:
             @("larp-gpu", "--lib", "legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory"),
             @("larp-hle", "--lib", "bulk_reads_go_below_normal_only_where_processors_are_to_spare"),
             @("larp-hle", "--lib", "a_worker_is_back_at_normal_priority_after_a_bulk_read"),
-            @("larp-hle", "--lib", "the_gi_preset_shortens_history_with_the_titles_rays_and_reflections")
+            @("larp-hle", "--lib", "the_gi_preset_shortens_history_with_the_titles_rays_and_reflections"),
+            @("larp-formats", "--lib", "imdct_simd_gives_the_bits_of_the_stepwise_transform"),
+            @("larp-formats", "--lib", "bcpack"),
+            @("larp-hle", "--lib", "deinterleave_stereo_avx2_is_bit_exact"),
+            @("larp-hle", "--lib", "streaming_reads_keep_normal_priority_unless_low_is_asked_for"),
+            @("larp-gpu", "--lib", "a_view_in_steady_use_is_never_let_go"),
+            @("larp-gpu", "--lib", "max_free_run_tracks_splits_coalesces_and_picks_fullest_fitting_heap"),
+            @("larp-gpu", "--lib", "an_eight_gib_card_under_its_target_keeps_textures"),
+            @("larp-gpu", "--lib", "loaded_dedup_eligibility_and_weak_reuse"),
+            @("larp-gpu", "--lib", "a_look_reads_a_bounded_part_of_the_slots_under_one_hold_of_the_lock"),
+            @("larp-gpu", "--lib", "code_translated_after_the_warmup_shed_is_shed_too"),
+            @("larp-gpu", "--lib", "atomic_slot_pool_packs_runs_that_do_not_fill_a_word"),
+            @("larp-gpu", "--lib", "a_tick_with_the_look_held_leaves_the_state_as_it_was"),
+            @("larp-gpu", "--lib", "trimmed_textures_past_the_cap_forget_the_oldest_not_the_latest"),
+            @("larp-gpu", "--lib", "a_table_filled_again_gets_a_view_of_the_new_length"),
+            @("larp-gpu", "--lib", "a_removed_device_is_not_dispatched_on"),
+            @("larp-gpu", "--lib", "auto_vrr_pacing_caps_just_under_the_refresh"),
+            @("larp-gpu", "--lib", "light_presents_pay_only_the_remaining_interval"),
+            @("larp-gpu", "--lib", "drain_keeps_pending_reads_visible_and_rechecks_new_arrivals"),
+            @("larp-gpu", "--lib", "negative_cache_matches_joined_ranges_across_publications"),
+            @("larp-gpu", "--lib", "read_only_flights_keep_the_published_index_and_aliases_still_count"),
+            @("larp-gpu", "--lib", "in_place_vertex_updates_match_full_array_rebuild"),
+            @("larp-gpu", "--lib", "slot_views_are_lazy_and_never_carry_entries_between_tables_or_stages"),
+            @("larp-gpu", "--lib", "repeated_table_root_preserves_cache_only_without_refill_or_replacement"),
+            @("larp-gpu", "--lib", "repeated_input_writes_only_invalidate_views_read_by_the_recorded_layout"),
+            @("larp-gpu", "--lib", "prewarmed_result_records_first_ask_once_even_if_creation_failed"),
+            @("larp", "--bin", "larp", "a_sleeper_is_woken_by_the_opening_and_not_by_the_clock"),
+            @("larp", "--bin", "larp", "only_this_pool_is_scaled")
           )
           foreach ($t in $tests) {
             Write-Host "=== cargo test -p $($t[0]) $($t[1]) $($t[2]) ==="
-            cargo test -p $t[0] $t[1] $t[2]
+            if ($t.Count -eq 4) {
+              cargo test -p $t[0] $t[1] $t[2] $t[3]
+            } else {
+              cargo test -p $t[0] $t[1] $t[2]
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -102,14 +133,14 @@ jobs:
           $sha256 = (Get-FileHash "$out\bin\larp.exe" -Algorithm SHA256).Hash
           $commit = (git rev-parse --short=12 HEAD).Trim()
           @"
-          LarpMoreBetter v0.8.1 Custom Build v2 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
+          LarpMoreBetter v0.8.1 Custom Build v3 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
           Commit:   $commit
           Profile:  dist (Fat LTO, codegen-units=1)
           Flags:    $env:RUSTFLAGS
           C/C++:    $env:CFLAGS
           SHA-256:  $sha256
 
-          Included audited patches (v1 + v2):
+          Included audited patches (v1 + v2 + v3):
           1.  Issue #594: AMD_PLAIN_BRANCHES + SUN_TILE_PACK (2f03a2df10503cef) + RDNA3 fold_ped_search
           2.  PR #459:    Glass reflection per-lane UV alpha test fix (6 reflection V-buffer shaders)
           3.  PR #552:    CS_GenerateMaterialMasks 256-frame fade noise (removes fixed grain)
@@ -125,6 +156,33 @@ jobs:
           13. PR #644:    Opt-in LARP_RT_ULTRA=gi preset (shorter GI/local-shadow trails, no extra rays)
           14. PortWatch:  LARP_HEAP_KEEP (from clancy-larp adb0767/5bff318/568452c) to eliminate 8 GB heap-create churn stalls
           15. PortWatch:  AMD Windows hanging-cables conservative rasterization fix (from clancy-larp 7f5937e, LARP_MESH_CONSERVATIVE)
+          16. PR #516:    TLS KeptCache, 16B HotEntry TablePage split, and recording hotpath reductions
+          17. PR #517:    RT PostBuild/CachedDecodedIbs pooling, zero-clone prebuild memo, aligned heaps::POOLS, max_free_run
+          18. PR #515:    AVX2 APU deinterleave/peak scan and unrolled BCPack decode
+          19. PR #482:    AVX2 XMA inverse MDCT FFT stage pairing (bit-exact)
+          20. PR #613:    Keep actively bound staged views alive (TOUCH_FRAMES=3 vs SWEEP_FRAMES=4)
+          21. PR #622:    Retain LARP_KEPT_FLOOR_MB unused mip textures under target on < 19.5 GiB GPUs
+          22. PR #623:    Normal disk I/O priority for DirectStorage streaming reads (SATA SSD fix; LARP_DSTORAGE_LOW_IO_PRIO=1 restores)
+          23. PR #775:    Deduplicate identical immutable loaded textures (<= 512 KiB)
+          24. PR #792:    Read texture slots in bounded chunks during sparse compaction
+          25. PR #796:    Shed late translated shader DXIL made after warmup on <= 24 GB RAM
+          26. PR #492:    Pack dynamic descriptor slot runs that do not fill a word
+          27. PR #497:    Skip VRAM trim tick while memory figures are locked
+          28. PR #498:    Keep latest trimmed textures when record hits 2048 cap
+          29. PR #505:    Scale 16-byte smallpool (LARP_SMALLPOOL_SCALE=4) to prevent ~1h crash (#345)
+          30. PR #779:    Hash viewed buffer records in own_table_cache key
+          31. PR #793:    Skip FSR upscaler dispatch on removed device (clean AMD crash trace)
+          32. PR #791:    Make Auto (VRR) frame pacing cap just under refresh rate
+          33. PR #808:    Limit lightweight loading-screen presents to 30 FPS before world entry
+          34. PR #807:    Build vertex buffer views in place for active slots
+          35. PR #809:    Detach ready texture uploads in one queue pass
+          36. PR #810:    Cache versioned in-flight write ranges on recording threads
+          37. PR #811:    Skip range publication for submissions without writes
+          38. PR #812:    Lazy reusable byte-view scratch across stage tables
+          39. PR #813:    Skip unchanged table root writes after consuming fill info
+          40. PR #815:    Retain validated input bindings across repeated vertex/index setters
+          41. PR #816:    Return completed pipelines directly on repeated requests
+          42. Clancy 2.1: LARP_QUEUE_PUT_YIELD (from clancy-larp 032c9cd1) WaitOnAddress/WakeByAddressAll queue put wait
           "@ | Set-Content -Path "$out\BUILD-INFO.txt" -Encoding utf8
 
       - name: Upload artifact

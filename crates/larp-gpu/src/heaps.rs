@@ -296,9 +296,17 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Largest contiguous free run in `free`, maintained for O(1) heap filtering.
+    max_free_run: u64,
     /// When this heap became empty (for `#3571` 60 s PC-heap hold).
     empty_since: Option<std::time::Instant>,
     ledgered: bool,
+}
+
+impl Heap {
+    fn recompute_max_free_run(&mut self) {
+        self.max_free_run = self.free.values().copied().max().unwrap_or(0);
+    }
 }
 
 /// How long extra empty PC (`Upload`/`ReadBack`/`Shared`) heaps are
@@ -463,16 +471,19 @@ struct Pool {
     churn: Churn,
 }
 
-type Pools = [Mutex<Pool>; KIND_COUNT];
+#[repr(align(64))]
+struct AlignedMutex<T>(Mutex<T>);
+
+type Pools = [AlignedMutex<Pool>; KIND_COUNT];
 
 const fn empty_pools() -> Pools {
-    [const { Mutex::new(Pool { heaps: Vec::new(), refused_at: None, churn: Churn::NEW }) }; KIND_COUNT]
+    [const { AlignedMutex(Mutex::new(Pool { heaps: Vec::new(), refused_at: None, churn: Churn::NEW })) }; KIND_COUNT]
 }
 
 static POOLS: Pools = empty_pools();
 
 /// Serialize growth per kind, without holding the table across CreateHeap.
-static CREATE: [Mutex<()>; KIND_COUNT] = [const { Mutex::new(()) }; KIND_COUNT];
+static CREATE: [AlignedMutex<()>; KIND_COUNT] = [const { AlignedMutex(Mutex::new(())) }; KIND_COUNT];
 
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
@@ -484,7 +495,7 @@ static PC_RELEASE_IMMEDIATELY: AtomicBool = AtomicBool::new(false);
 static PC_PRESSURE: Mutex<PcPressure> = Mutex::new(PcPressure { sampled_at: None, consecutive: 0 });
 
 fn lock_pool(table: &Pools, kind: Kind) -> std::sync::MutexGuard<'_, Pool> {
-    table[kind as usize].lock().unwrap_or_else(|e| e.into_inner())
+    table[kind as usize].0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn pool(kind: Kind) -> std::sync::MutexGuard<'static, Pool> {
@@ -621,17 +632,20 @@ fn take_with_commit_retry(
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
-                let h = h.as_ref().filter(|h| h.size == heap_size)?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let h = h.as_ref().filter(|h| h.size == heap_size && h.free_bytes >= len && h.max_free_run >= len)?;
+                Some((h.free_bytes, i))
             })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+            .min_by_key(|&(free, _)| free);
+        if let Some((_, i)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
+            && let Some((&at, &n)) = h.free.iter().find(|&(_, &n)| n >= len)
         {
             h.free.remove(&at);
             if n > len {
                 h.free.insert(at + len, n - len);
+            }
+            if n == h.max_free_run {
+                h.recompute_max_free_run();
             }
             h.free_bytes -= len;
             h.empty_since = None;
@@ -648,7 +662,7 @@ fn take_with_commit_retry(
     // Serialize heap creation per kind and re-check `POOLS` so concurrent
     // misses share the single 128 MiB heap just created instead of allocating
     // N * 128 MiB simultaneously.
-    let _creating = CREATE[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let _creating = CREATE[kind as usize].0.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = try_existing() {
         return Ok(found);
     }
@@ -718,7 +732,15 @@ fn take_with_commit_retry(
     if heap_size > len {
         free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None, ledgered };
+    let made = Heap {
+        heap: heap.clone(),
+        size: heap_size,
+        free,
+        free_bytes: heap_size - len,
+        max_free_run: heap_size - len,
+        empty_since: None,
+        ledgered,
+    };
     let mut pool = lock_pool(table, kind);
     pool.refused_at = None;
     pool.churn.made(crate::host::now_ms());
@@ -766,6 +788,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if len > h.max_free_run {
+            h.max_free_run = len;
+        }
         let is_empty = h.empty();
         if is_empty {
             h.empty_since = Some(std::time::Instant::now());
@@ -1308,7 +1333,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = POOLS.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64).sum();
+    let heaps = POOLS.iter().map(|p| p.0.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64).sum();
     [
         PLACED.load(Ordering::Relaxed),
         RETURNED.load(Ordering::Relaxed),
@@ -2036,5 +2061,119 @@ mod lifetime_heap_tests {
             lock_pool(&table, Kind::Card).refused_at.is_none(),
             "recovered allocation must leave refused_at == None"
         );
+    }
+
+    #[test]
+    fn max_free_run_tracks_splits_coalesces_and_picks_fullest_fitting_heap() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: only creating a lightweight CPU-side heap or skipping when no D3D12 adapter exists.
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        let make_heap = |size: u64| {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: size,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut h: Option<ID3D12Heap> = None;
+            // SAFETY: live descriptor and output pointer.
+            unsafe { device.CreateHeap(&desc, &mut h) }.unwrap();
+            h.unwrap()
+        };
+
+        // Test split + coalesce-left + coalesce-right + coalesce-both on Heap directly via Pools.
+        let table = empty_pools();
+        let size = 4 * STEP;
+        let h0 = make_heap(size);
+        let h1 = make_heap(size);
+        {
+            let mut p = lock_pool(&table, Kind::Upload);
+            // h0: 2*STEP free in two separate 1*STEP fragments (free_bytes=2*STEP, max_free_run=STEP).
+            p.heaps.push(Some(Heap {
+                heap: h0,
+                size,
+                free: BTreeMap::from([(0, STEP), (2 * STEP, STEP)]),
+                free_bytes: 2 * STEP,
+                max_free_run: STEP,
+                empty_since: None,
+                ledgered: false,
+            }));
+            // h1: 3*STEP free contiguously (free_bytes=3*STEP, max_free_run=3*STEP).
+            p.heaps.push(Some(Heap {
+                heap: h1,
+                size,
+                free: BTreeMap::from([(0, 3 * STEP)]),
+                free_bytes: 3 * STEP,
+                max_free_run: 3 * STEP,
+                empty_since: None,
+                ledgered: false,
+            }));
+        }
+
+        // Request 2*STEP: h0 is fuller but max_free_run < 2*STEP, so must pick h1 @ 0.
+        let taken = take_with(&table, Kind::Upload, size, 2 * STEP, false, Instant::now, |_| {
+            panic!("should fit in h1 without growing")
+        })
+        .ok()
+        .flatten()
+        .unwrap();
+        assert_eq!((taken.1, taken.2), (1, 0));
+        {
+            let p = lock_pool(&table, Kind::Upload);
+            let h = p.heaps[1].as_ref().unwrap();
+            assert_eq!(h.free_bytes, STEP);
+            assert_eq!(h.max_free_run, STEP);
+        }
+
+        // Request STEP: h1 now has strictly smaller free_bytes (STEP < 2*STEP) and fits, so must pick h1 @ 2*STEP.
+        let taken2 = take_with(&table, Kind::Upload, size, STEP, false, Instant::now, |_| {
+            panic!("should fit in h1 without growing")
+        })
+        .ok()
+        .flatten()
+        .unwrap();
+        assert_eq!((taken2.1, taken2.2), (1, 2 * STEP));
+        {
+            let p = lock_pool(&table, Kind::Upload);
+            let h = p.heaps[1].as_ref().unwrap();
+            assert_eq!(h.free_bytes, 0);
+            assert_eq!(h.max_free_run, 0);
+        }
+
+        // Coalesce tests on h0 via manual put_back logic (left, right, both).
+        {
+            let insert_coalesce = |h: &mut Heap, mut at: u64, mut len: u64| {
+                h.free_bytes += len;
+                if let Some((&before, &n)) = h.free.range(..at).next_back()
+                    && before + n == at
+                {
+                    h.free.remove(&before);
+                    at = before;
+                    len += n;
+                }
+                if let Some(&n) = h.free.get(&(at + len)) {
+                    h.free.remove(&(at + len));
+                    len += n;
+                }
+                h.free.insert(at, len);
+                if len > h.max_free_run {
+                    h.max_free_run = len;
+                }
+            };
+            let mut p = lock_pool(&table, Kind::Upload);
+            let h = p.heaps[0].as_mut().unwrap();
+            // Bridge (STEP, STEP) between (0, STEP) and (2*STEP, STEP) -> (0, 3*STEP).
+            insert_coalesce(h, STEP, STEP);
+            assert_eq!(h.free, BTreeMap::from([(0, 3 * STEP)]));
+            assert_eq!(h.max_free_run, 3 * STEP);
+            // Coalesce left at 3*STEP -> full (0, 4*STEP).
+            insert_coalesce(h, 3 * STEP, STEP);
+            assert_eq!(h.free, BTreeMap::from([(0, 4 * STEP)]));
+            assert_eq!(h.max_free_run, 4 * STEP);
+            assert!(h.empty());
+        }
     }
 }

@@ -3284,9 +3284,25 @@ mod used_lately_tests {
     }
 }
 
+#[inline(always)]
 fn held_lately_64() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_HELD_LATELY_64").as_deref() != Ok("0"))
+    const UNREAD: u8 = 0;
+    const OFF: u8 = 1;
+    const ON: u8 = 2;
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNREAD);
+    match STATE.load(Ordering::Relaxed) {
+        ON => true,
+        OFF => false,
+        _ => init_held_lately_64(&STATE),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_held_lately_64(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("LARP_HELD_LATELY_64").as_deref() != Ok("0");
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 static WAVE_LANE_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -9075,27 +9091,13 @@ impl ReadSettle {
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
 
-/// What the flights in the air may write ([`Line`]'s `written` and
-/// `by_copy`) as they were last changed, written under the line's lock
-/// ([`in_air_changed`]): the recording threads ask at every constant view,
-/// and do not wait for the line or for each other.
-#[allow(clippy::type_complexity)]
-static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
-
-/// The line's `written` and `by_copy` are these now.
-fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    now.0.clear();
-    now.0.extend_from_slice(written);
-    now.1.clear();
-    now.1.extend_from_slice(by_copy);
-}
+mod flight_ranges;
+use flight_ranges::publish as in_air_changed;
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
-    touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
+    flight_ranges::overlaps(from, to)
 }
 
 /// Whether what flights in the air may write of title memory `[from, to)`
@@ -9104,11 +9106,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
-    let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    flight_ranges::only(owner, from, to)
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -9800,6 +9798,47 @@ fn join_copy_ranges(
         }
     }
     ranges.truncate(w + 1);
+}
+
+/// Both flight insertion paths hold the line lock. Keep publishing the
+/// flight itself even when it adds no memory hazards. The last published
+/// indices already describe every older flight in that case.
+fn publish_flight_ranges(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    sent: &Sent,
+) {
+    let more = sent.back.iter().flat_map(|(shadow, ranges)| {
+        let owner = std::sync::Arc::as_ptr(shadow) as usize;
+        ranges.iter().map(move |&(a, b)| (owner, a, b))
+    })
+    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+    .chain(closed_in_line(&sent.closed));
+    if append_flight_ranges(written, by_copy, more) {
+        in_air_changed(written, by_copy);
+    }
+}
+
+/// Walk the incoming declarations once. Empty and invalid ranges cannot
+/// change either index, so avoid sorting or taking the publication lock.
+fn append_flight_ranges(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    more: impl IntoIterator<Item = (usize, usize, usize)>,
+) -> bool {
+    let old = written.len();
+    for (owner, a, b) in more {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if written.len() == old {
+        return false;
+    }
+    join_ranges(written, []);
+    join_copy_ranges(by_copy, []);
+    true
 }
 
 /// Whether anything is in the air.
@@ -15170,26 +15209,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            publish_flight_ranges(written, by_copy, &sent);
             let was_full = *flying >= LATE_MOST;
             *flying += order.len();
             if !was_full && *flying >= LATE_MOST {
@@ -15283,26 +15303,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            publish_flight_ranges(written, by_copy, &sent);
             *flying += 1;
             if *flying == LATE_MOST {
                 LATE_FULL.store(true, Ordering::Relaxed);
@@ -19577,6 +19578,7 @@ impl HostList {
     /// place in `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
+    #[inline]
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let hashed = held_lately_64();
@@ -19588,30 +19590,46 @@ impl HostList {
         };
         let hit = first_slot.load(Ordering::Relaxed) == copy
             || second_slot.is_some_and(|slot| slot.load(Ordering::Relaxed) == copy);
-        let first = if hit {
-            false
-        } else {
-            let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            };
-            let previous = first_slot.load(Ordering::Relaxed);
-            if let Some(slot) = second_slot
-                && previous != copy
+        if hit {
+            #[cfg(feature = "diagnostics")]
             {
-                slot.store(previous, Ordering::Relaxed);
+                use crate::descriptor::host::drawstat;
+                drawstat::add(drawstat::HELD_LATELY_HITS, 1);
+                drawstat::add(drawstat::COPIES_HELD_AGAIN, 1);
             }
-            first_slot.store(copy, Ordering::Relaxed);
-            first
+            return false;
+        }
+        self.hold_copy_slow(shadow, copy, first_slot, second_slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hold_copy_slow(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        copy: usize,
+        first_slot: &std::sync::atomic::AtomicUsize,
+        second_slot: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> bool {
+        let mut deferred = self.deferred();
+        let first = match deferred.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
         };
+        let previous = first_slot.load(Ordering::Relaxed);
+        if let Some(slot) = second_slot
+            && previous != copy
+        {
+            slot.store(previous, Ordering::Relaxed);
+        }
+        first_slot.store(copy, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
-            drawstat::add(if hit { drawstat::HELD_LATELY_HITS } else { drawstat::HELD_LATELY_MISSES }, 1);
+            drawstat::add(drawstat::HELD_LATELY_MISSES, 1);
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
@@ -29428,6 +29446,22 @@ mod zero_frame_alloc_host_tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn read_only_flights_keep_the_published_index_and_aliases_still_count() {
+        let mut written = vec![(10, 40)];
+        let mut owners = vec![(1, 10, 40)];
+        assert!(!append_flight_ranges(&mut written, &mut owners, []));
+        assert!(!append_flight_ranges(&mut written, &mut owners, [(2, 18, 18), (0, 70, 50)]));
+        assert_eq!(owners, [(1, 10, 40)]);
+        assert!(append_flight_ranges(&mut written, &mut owners, [(2, 15, 20)]));
+        assert_eq!(written, [(10, 40)]);
+        assert!(touches_other(&written, &owners, 1, 15, 16));
+        assert!(!touches_other(&written, &owners, 1, 20, 25));
+        assert!(append_flight_ranges(&mut written, &mut owners, [(0, 40, 50), (2, 12, 15)]));
+        assert_eq!(written, [(10, 50)]);
+        assert_eq!(owners, [(0, 40, 50), (1, 10, 40), (2, 12, 20)]);
+    }
 
     #[test]
     fn join_ranges_and_join_copy_ranges_coalesce_in_place() {

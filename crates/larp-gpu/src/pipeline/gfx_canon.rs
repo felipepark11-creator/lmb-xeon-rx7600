@@ -233,9 +233,33 @@ fn unified_root_from(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+#[inline(always)]
 fn stats() -> bool {
+    #[cfg(test)]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        return crate::perf_flags::env_bool_default_off(&ENABLED, "LARP_GFX_ROOT_STATS", "graphics root argument counters");
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::AtomicU8;
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        match STATE.load(Relaxed) {
+            2 => true,
+            1 => false,
+            _ => stats_init(&STATE),
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn stats_init(state: &std::sync::atomic::AtomicU8) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool_default_off(&ENABLED, "LARP_GFX_ROOT_STATS", "graphics root argument counters")
+    let on = crate::perf_flags::env_bool_default_off(&ENABLED, "LARP_GFX_ROOT_STATS", "graphics root argument counters");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 static COUNTERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -250,12 +274,14 @@ pub(crate) fn root_set(previous: usize, heaps_reset: bool, canonical: bool) {
     }
 }
 
+#[inline(always)]
 pub(crate) fn cbv_sent() {
     if stats() {
         COUNTERS[4].fetch_add(1, Relaxed);
     }
 }
 
+#[inline(always)]
 pub(crate) fn unused_skipped(count: usize) {
     if stats() {
         COUNTERS[5].fetch_add(count as u64, Relaxed);

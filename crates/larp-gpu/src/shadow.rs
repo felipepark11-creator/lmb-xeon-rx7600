@@ -4422,6 +4422,7 @@ struct Kept {
     from: u64,
     until: u64,
     end: u64,
+    fed: bool,
     copy: std::rc::Rc<Arc<Shadow>>,
 }
 
@@ -4457,32 +4458,195 @@ impl Found {
     }
 }
 
+#[inline(always)]
 fn lock_shard_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let parse_opt = |name: &str| -> Option<bool> {
-            let v = std::env::var(name).ok()?;
-            match v.trim().to_ascii_lowercase().as_str() {
-                "0" | "false" | "off" | "no" => Some(false),
-                "1" | "true" | "on" | "yes" => Some(true),
-                _ => None,
-            }
-        };
-        let on = parse_opt("LARP_LOCK_SHARD").or_else(|| parse_opt("W5-LOCK-SHARD")).unwrap_or(true);
-        if on {
-            tracing::info!("shadow: 32-entry table-validated TLS kept-answer cache enabled (LARP_LOCK_SHARD=1)");
+    const UNREAD: u8 = 0;
+    const OFF: u8 = 1;
+    const ON: u8 = 2;
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNREAD);
+    match STATE.load(Ordering::Relaxed) {
+        ON => true,
+        OFF => false,
+        _ => init_lock_shard(&STATE),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_lock_shard(state: &std::sync::atomic::AtomicU8) -> bool {
+    let parse_opt = |name: &str| -> Option<bool> {
+        let v = std::env::var(name).ok()?;
+        match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => Some(false),
+            "1" | "true" | "on" | "yes" => Some(true),
+            _ => None,
         }
-        on
-    })
+    };
+    let on = parse_opt("LARP_LOCK_SHARD").or_else(|| parse_opt("W5-LOCK-SHARD")).unwrap_or(true);
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!("shadow: 64-entry sorted L0+L1 TLS kept-answer cache enabled (LARP_LOCK_SHARD=1)");
+    }
+    on
 }
 
 /// Answers a thread keeps at a time (default vs `LARP_LOCK_SHARD=1`).
 const KEPT: usize = 4;
-const KEPT_SHARDED: usize = 32;
+const KEPT_SHARDED: usize = 64;
+
+/// Compact per-thread cache of `BUFFERS` answers (`entry.object.is_none()`),
+/// invalidated in O(1) whenever `RADIX.epoch()` changes.
+struct KeptCache {
+    opened: u64,
+    mru_from: u64,
+    mru_until: u64,
+    mru_end: u64,
+    mru_idx: u8,
+    len: u8,
+    evict: u8,
+    froms: [u64; KEPT_SHARDED],
+    bounds: [(u64, u64); KEPT_SHARDED],
+    fed: [bool; KEPT_SHARDED],
+    copies: [Option<std::rc::Rc<Arc<Shadow>>>; KEPT_SHARDED],
+}
+
+impl KeptCache {
+    const fn new() -> Self {
+        Self {
+            opened: u64::MAX,
+            mru_from: 0,
+            mru_until: 0,
+            mru_end: 0,
+            mru_idx: 0,
+            len: 0,
+            evict: 0,
+            froms: [0; KEPT_SHARDED],
+            bounds: [(0, 0); KEPT_SHARDED],
+            fed: [false; KEPT_SHARDED],
+            copies: [const { None }; KEPT_SHARDED],
+        }
+    }
+
+    #[inline]
+    fn clear_for(&mut self, opened: u64) {
+        let n = self.len as usize;
+        for slot in &mut self.copies[..n] {
+            *slot = None;
+        }
+        self.len = 0;
+        self.evict = 0;
+        self.mru_from = 0;
+        self.mru_until = 0;
+        self.mru_end = 0;
+        self.mru_idx = 0;
+        self.opened = opened;
+    }
+
+    #[inline]
+    fn find_idx(&mut self, opened: u64, address: u64, end: u64) -> Option<usize> {
+        if self.opened != opened {
+            if self.len != 0 {
+                self.clear_for(opened);
+            } else {
+                self.opened = opened;
+            }
+            return None;
+        }
+        let n = self.len as usize;
+        if n == 0 {
+            return None;
+        }
+        if self.mru_from <= address && address < self.mru_until && end <= self.mru_end {
+            return Some(self.mru_idx as usize);
+        }
+        let pos = self.froms[..n].partition_point(|&f| f <= address);
+        if pos == 0 {
+            return None;
+        }
+        let target_from = self.froms[pos - 1];
+        let mut i = pos;
+        while i > 0 {
+            i -= 1;
+            if self.froms[i] != target_from {
+                break;
+            }
+            let (until, bound_end) = self.bounds[i];
+            if address < until && end <= bound_end {
+                self.mru_from = target_from;
+                self.mru_until = until;
+                self.mru_end = bound_end;
+                self.mru_idx = i as u8;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, answer: Kept, cap: usize) {
+        if answer.from >= answer.until || answer.from >= answer.end {
+            return;
+        }
+        if self.opened != answer.opened {
+            self.clear_for(answer.opened);
+        }
+        let mut n = self.len as usize;
+        let mut pos = self.froms[..n].partition_point(|&f| f <= answer.from);
+        let mut check = pos;
+        while check > 0 && self.froms[check - 1] == answer.from {
+            check -= 1;
+            if self.bounds[check] == (answer.until, answer.end) {
+                self.copies[check] = Some(answer.copy);
+                self.fed[check] = answer.fed;
+                self.mru_from = answer.from;
+                self.mru_until = answer.until;
+                self.mru_end = answer.end;
+                self.mru_idx = check as u8;
+                return;
+            }
+        }
+        if n >= cap {
+            let mut victim = (self.evict as usize) % n;
+            if n > 1 && victim == self.mru_idx as usize {
+                victim = (victim + 1) % n;
+            }
+            self.evict = ((victim + 1) % cap) as u8;
+            self.copies[victim] = None;
+            let tail = n - 1;
+            if victim < tail {
+                self.froms.copy_within(victim + 1..n, victim);
+                self.bounds.copy_within(victim + 1..n, victim);
+                self.fed.copy_within(victim + 1..n, victim);
+                for j in victim..tail {
+                    self.copies[j] = self.copies[j + 1].take();
+                }
+            }
+            n = tail;
+            pos = self.froms[..n].partition_point(|&f| f <= answer.from);
+        }
+        if pos < n {
+            self.froms.copy_within(pos..n, pos + 1);
+            self.bounds.copy_within(pos..n, pos + 1);
+            self.fed.copy_within(pos..n, pos + 1);
+            for j in (pos..n).rev() {
+                self.copies[j + 1] = self.copies[j].take();
+            }
+        }
+        self.froms[pos] = answer.from;
+        self.bounds[pos] = (answer.until, answer.end);
+        self.fed[pos] = answer.fed;
+        self.copies[pos] = Some(answer.copy);
+        self.len = (n + 1) as u8;
+        self.mru_from = answer.from;
+        self.mru_until = answer.until;
+        self.mru_end = answer.end;
+        self.mru_idx = pos as u8;
+    }
+}
 
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    /// The thread's kept answers (boxed once per thread to keep TLS block tiny).
+    static KEPT_ANSWERS: std::cell::RefCell<Box<KeptCache>> =
+        std::cell::RefCell::new(Box::new(KeptCache::new()));
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -4511,32 +4675,22 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)` at `opened`, if one does.
+/// `f` of `(copy, is_fed)` a kept answer of the calling thread gives for `[address,
+/// end)` at `opened`, if one does. Also invalidates stale epochs in O(1).
 #[inline]
-fn kept_at<R>(opened: u64, address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+fn kept_at<R>(opened: u64, address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>, bool) -> R) -> Option<R> {
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        let idx = cache.find_idx(opened, address, end)?;
+        let copy = cache.copies[idx].as_ref()?;
+        let is_fed = cache.fed[idx];
+        Some(f(copy, is_fed))
     })
 }
 
-/// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
+/// The calling thread keeps `answer`, replacing stale epoch entries in O(1).
 fn keep(answer: Kept) {
     let cap = if lock_shard_on() { KEPT_SHARDED } else { KEPT };
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < cap {
-            kept.push(answer);
-        } else {
-            *next %= cap;
-            kept[*next] = answer;
-            *next = (*next + 1) % cap;
-        }
-    });
+    KEPT_ANSWERS.with_borrow_mut(|cache| cache.insert(answer, cap));
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -5286,7 +5440,7 @@ pub(crate) fn peek_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(copy) = crate::gut_uma::existing_copy(address) {
         return Some(copy);
     }
-    if let Some(copy) = kept_at(RADIX.epoch(), address, end, |copy| Arc::clone(copy)) {
+    if let Some(copy) = kept_at(RADIX.epoch(), address, end, |copy, _| Arc::clone(copy)) {
         return Some(copy);
     }
     let table = buffers();
@@ -5341,25 +5495,13 @@ fn found_inner(address: u64, len: u64, loose_ask: LooseAsk) -> Option<Found> {
     // Single monotonic epoch load validates both TLS kept fed-heap answers
     // (`Rc<Arc<Shadow>>`, non-atomic) and the lock-free radix fast path.
     let epoch = RADIX.epoch();
-    let mut stale_kept = false;
-    if let Some(copy) = KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        for k in kept {
-            if k.opened != epoch {
-                stale_kept = true;
-            } else if k.from <= address && address < k.until && end <= k.end {
-                return Some(std::rc::Rc::clone(&k.copy));
-            }
-        }
-        None
-    }) {
+    if let Some((copy, is_fed)) = kept_at(epoch, address, end, |c, fed| (std::rc::Rc::clone(c), fed)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        if !is_fed {
+            note_small(&copy);
+        }
         return Some(Found::Kept(copy));
-    }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    if stale_kept {
-        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| kept.retain(|k| k.opened == epoch));
     }
     // Lock-free 2-level 64 KiB direct radix lookup (`TOP_LEN = 256` x `65,536`
     // `AtomicU64` leaves, inline `SmallRuns` split fallback).
@@ -5574,7 +5716,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
     let epoch = RADIX.epoch();
-    if kept_at(epoch, base, end, |_| ()).is_some() {
+    if kept_at(epoch, base, end, |_, _| ()).is_some() {
         return width;
     }
     match RADIX_TLS.with_borrow_mut(|tls| RADIX.check_held_with_tls(tls, epoch, base, end)) {
@@ -5853,10 +5995,10 @@ fn lookup(address: u64, len: u64, end: u64, loose_ask: LooseAsk) -> Option<Arc<S
                 return missed(table, address, end, len, loose_ask);
             };
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                // Any materialized buffer with no `bufobj::Object` stands until
+                // `RADIX.epoch()` changes, so keep both fed-heap and regular
+                // buffer answers in the thread's L0+L1 TLS cache under the read lock.
+                if entry.object.is_none() {
                     let until = next_start_above(map, address);
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
@@ -5865,6 +6007,7 @@ fn lookup(address: u64, len: u64, end: u64, loose_ask: LooseAsk) -> Option<Arc<S
                         from,
                         until,
                         end: entry.end,
+                        fed: shadow.fed,
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
                 }
