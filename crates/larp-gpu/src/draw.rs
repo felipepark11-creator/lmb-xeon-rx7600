@@ -8016,6 +8016,9 @@ impl State {
         let _ = (named, host);
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        if alive && slots.len() >= crate::heappass::MIN_SLOTS {
+            crate::heappass::premake(heap, host, slots);
+        }
         for (n, &index) in slots.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             let _before = picks.take(index);

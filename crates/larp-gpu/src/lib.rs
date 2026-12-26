@@ -46,6 +46,7 @@ mod placedrt;
 mod poolheap;
 pub mod heapfeed;
 pub(crate) mod heapahead;
+mod heappass;
 pub mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
