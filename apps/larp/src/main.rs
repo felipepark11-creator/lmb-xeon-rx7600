@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod buffer_deadline;
 mod census;
 mod copyback;
 #[cfg(windows)]
@@ -22,6 +23,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phone_exposure;
 mod pieces;
 mod poolfix;
 mod poolfull;

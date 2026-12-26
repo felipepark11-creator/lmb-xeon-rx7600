@@ -103,7 +103,21 @@ jobs:
             @("larp-gpu", "--lib", "repeated_input_writes_only_invalidate_views_read_by_the_recorded_layout"),
             @("larp-gpu", "--lib", "prewarmed_result_records_first_ask_once_even_if_creation_failed"),
             @("larp", "--bin", "larp", "a_sleeper_is_woken_by_the_opening_and_not_by_the_clock"),
-            @("larp", "--bin", "larp", "only_this_pool_is_scaled")
+            @("larp", "--bin", "larp", "only_this_pool_is_scaled"),
+            @("larp-gpu", "--lib", "a_video_plane_copied_straight_is_the_upload_its_rows_laid_out_make"),
+            @("larp-gpu", "--lib", "a_plane_whose_rows_need_laying_out_is_not_copied_straight"),
+            @("larp-gpu", "--lib", "only_large_completed_count_bursts_delay_assistance"),
+            @("larp-gpu", "--lib", "assistant_only_claims_the_bounded_ready_prefix_needed_for_room"),
+            @("larp-gpu", "--lib", "blocked_release_can_be_assisted_without_crossing_a_fence_or_finishing_flush_early"),
+            @("larp-gpu", "--lib", "primary_alone_drains_pressure_and_releases_every_item"),
+            @("larp-gpu", "--lib", "frame_generation_leaves_a_series_s_pool_on_an_eight_gb_card"),
+            @("larp-gpu", "--lib", "a_save_that_waits_is_lent_for_with_the_loads_before_it"),
+            @("larp-gpu", "--lib", "a_full_card_lends_a_save_its_buffer_alone"),
+            @("larp-gpu", "--lib", "only_the_slots_given_back_that_a_read_writes_rest"),
+            @("larp-gpu", "--lib", "a_resting_slot_is_no_place_until_its_read_is_done"),
+            @("larp-gpu", "--lib", "slots_given_back_under_a_read_rest_and_an_emptied_page_rests_whole"),
+            @("larp-game", "--lib", "phone_exposure::tests"),
+            @("larp", "--bin", "larp", "buffer_deadline::tests")
           )
           function Invoke-CargoChecked([string[]]$CargoArgs) {
             Write-Host "=== cargo $($CargoArgs -join ' ') ==="
@@ -188,14 +202,14 @@ jobs:
           $sha256 = (Get-FileHash "$out\bin\larp.exe" -Algorithm SHA256).Hash
           $commit = (git rev-parse --short=12 HEAD).Trim()
           @"
-          LarpMoreBetter v0.8.1 Custom Build v3 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
+          LarpMoreBetter v0.8.1 Custom Build v4 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
           Commit:   $commit
           Profile:  dist (Fat LTO, codegen-units=1)
           Flags:    $env:RUSTFLAGS
           C/C++:    $env:CFLAGS
           SHA-256:  $sha256
 
-          Included audited patches (v1 + v2 + v3):
+          Included audited patches (v1 + v2 + v3 + v4):
           1.  Issue #594: AMD_PLAIN_BRANCHES + SUN_TILE_PACK (2f03a2df10503cef) + RDNA3 fold_ped_search
           2.  PR #459:    Glass reflection per-lane UV alpha test fix (6 reflection V-buffer shaders)
           3.  PR #552:    CS_GenerateMaterialMasks 256-frame fade noise (removes fixed grain)
@@ -238,6 +252,13 @@ jobs:
           40. PR #815:    Retain validated input bindings across repeated vertex/index setters
           41. PR #816:    Return completed pipelines directly on repeated requests
           42. Clancy 2.1: LARP_QUEUE_PUT_YIELD (from clancy-larp 032c9cd1) WaitOnAddress/WakeByAddressAll queue put wait
+          43. PR #871:    Single-copy straight upload for linear Bink video planes (texevents.rs)
+          44. PR #868:    Bounded parallel completion-reaper assist helper (LARP_REAP_ASSIST, preserves PR #519 priority)
+          45. PR #884:    Lend for the title's save buffers while a save waits ("Couldn't save")
+          46. PR #885:    Keep the Series S streaming budget (3977 MB) with FG on 8 GB cards
+          47. Clancy 2.1: Shared small-page in-flight storage read guard (from clancy-larp 7f5937e / VODKA #4232)
+          48. LMB v0.9.0: Unpaused millisecond deadlines for title save/buffer requests (buffer_deadline.rs)
+          49. LMB v0.9.0: Preserve exposure adaptation when opening/closing the in-game phone (phone_exposure.rs)
           "@ | Set-Content -Path "$out\BUILD-INFO.txt" -Encoding utf8
 
       - name: Upload artifact

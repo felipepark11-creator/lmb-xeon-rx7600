@@ -461,6 +461,7 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::buffer_deadline::install(&hash, image.base())?;
     crate::hooks::range_allocator(&hash, image.base());
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)
     // and vehicle pool free-list cycle/OOB guards (prevents 30 s watchdog freeze, LARP_VEH_FREELIST_GUARD).
@@ -540,6 +541,7 @@ pub fn run(
     crate::hooks::tlas_audit(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
     crate::weather::install(&hash, image.base());
