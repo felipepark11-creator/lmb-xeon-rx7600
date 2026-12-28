@@ -53,10 +53,16 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 namespace D3D12MA {
 // D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+// D3D12MemAlloc.cpp: sparse heap currently being emptied by mip compaction (`larp_d3d12ma_avoid`).
+extern std::atomic<ID3D12Heap*> g_LarpAvoided;
 }
 
 extern "C" void larp_d3d12ma_set_narrow_search(BOOL enabled) {
     D3D12MA::g_LarpTlsfNarrowSearch.store(enabled != 0, std::memory_order_relaxed);
+}
+
+extern "C" void larp_d3d12ma_avoid(void* heap) {
+    D3D12MA::g_LarpAvoided.store(static_cast<ID3D12Heap*>(heap), std::memory_order_relaxed);
 }
 
 static const int KINDS = 4;

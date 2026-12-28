@@ -4846,6 +4846,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // larp: narrow any remaining `CreateAllocationRequest` search to lists that can hold
 // the allocation (`larp_d3d12ma_set_narrow_search`, LARP_TEXHEAP_FAST_SEARCH).
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+// larp: sparse heap currently being emptied by `larp-mip-compaction`; skipped on pass 0
+// and used only on pass 1 before allocating a brand-new block (`larp_d3d12ma_avoid`).
+std::atomic<ID3D12Heap*> g_LarpAvoided{nullptr};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -9055,10 +9058,15 @@ HRESULT BlockVector::AllocatePage(
     // 1. Search existing allocations
     {
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
+        // larp: a second pass takes the avoided (draining) heap only before creating a new block.
+        ID3D12Heap* const avoided = g_LarpAvoided.load(std::memory_order_relaxed);
+        for (int pass = 0; pass < (avoided ? 2 : 1); ++pass)
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (avoided && (pCurrBlock->GetHeap() == avoided) != (pass == 1))
+                continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,

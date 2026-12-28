@@ -3612,10 +3612,17 @@ impl CompactLook {
     }
 }
 
+fn first_uncooled_sparse_heap(sparse: &[u64], cooled: &HashMap<u64, u64>, now: u64) -> u64 {
+    sparse.iter().copied().find(|&h| !CompactLook::cooling(cooled, h, now)).unwrap_or(0)
+}
+
 fn compact_look() {
     static COOLDOWN: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(Default::default);
     let Some(host) = crate::host::host_if_initialized() else { return };
-    let Some((sparse, free)) = sparse_heaps() else { return };
+    let Some((sparse, free)) = sparse_heaps() else {
+        crate::texheap::avoid(0);
+        return;
+    };
     let order = movable_in(&sparse);
     if order.is_empty() {
         return;
@@ -3623,6 +3630,8 @@ fn compact_look() {
     let now = crate::host::started();
     let mut cooled = COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
     cooled.retain(|_, &mut until| until > now);
+    // Keep new placements out of the draining sparse block until in-flight fences free it.
+    crate::texheap::avoid(first_uncooled_sparse_heap(&sparse, &cooled, now));
     let mut look = CompactLook::default();
     let mut placed = Vec::new();
     let mut destination_free = free;
@@ -6044,6 +6053,19 @@ mod wddm_spill_tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn compact_avoid_picks_first_uncooled_sparse_heap() {
+        let mut cooled = HashMap::new();
+        assert_eq!(first_uncooled_sparse_heap(&[], &cooled, 100), 0);
+        assert_eq!(first_uncooled_sparse_heap(&[0x100, 0x200], &cooled, 100), 0x100);
+        cooled.insert(0x100, 150);
+        assert_eq!(first_uncooled_sparse_heap(&[0x100, 0x200], &cooled, 100), 0x200);
+        assert_eq!(first_uncooled_sparse_heap(&[0x100, 0x200], &cooled, 150), 0x100);
+        cooled.insert(0x200, 200);
+        assert_eq!(first_uncooled_sparse_heap(&[0x100, 0x200], &cooled, 100), 0);
+        crate::texheap::avoid(0);
     }
 
     #[test]

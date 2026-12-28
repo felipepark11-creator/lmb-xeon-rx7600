@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+mod stream_speed;
 mod tupdate_hle;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -1489,6 +1490,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            watch: base + p.watch,
             pause: base + p.pause,
             save_buffers: p.save_buffers.map(|at| base + at),
         },
@@ -3127,6 +3129,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    larp_hle::pager::relieve();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -4276,6 +4279,12 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
     }
+}
+
+/// Replaces the title's high-speed vehicle rising-band throttle when opted in
+/// via `LARP_STREAM_SPEED_RULE=soft|off` (default `title` leaves it untouched).
+pub fn stream_speed_rule(blake3_hex: &str, base: usize) {
+    stream_speed::install(blake3_hex, base);
 }
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.

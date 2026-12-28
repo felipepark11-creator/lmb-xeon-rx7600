@@ -1221,6 +1221,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
+        self.publish_oldest_pending();
         Some(Job {
             lane: id,
             #[cfg(windows)]
@@ -1271,11 +1272,15 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let submitted_at = queue_age_now();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(mut request, into) => {
+                    request.submitted_at = submitted_at;
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1283,7 +1288,22 @@ impl Lanes {
             }
         }
         lane.flush();
+        self.publish_oldest_pending();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+    }
+
+    fn oldest_pending(&self) -> Option<Instant> {
+        self.lanes
+            .values()
+            .filter_map(|lane| lane.reads.front().and_then(|(_, req, ..)| req.submitted_at))
+            .min()
+    }
+
+    fn publish_oldest_pending(&self) {
+        if !queue_age_observed() {
+            return;
+        }
+        publish_queue_age(self.oldest_pending());
     }
 }
 
@@ -1386,6 +1406,7 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    lanes.publish_oldest_pending();
     scheduler.finished.notify_all();
     drop(lanes);
     drop(dropped_requests);
@@ -1486,6 +1507,7 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    submitted_at: Option<Instant>,
 }
 
 impl QueuedRequest {
@@ -1493,7 +1515,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, submitted_at: None }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1517,6 +1539,42 @@ impl std::ops::Deref for QueuedRequest {
 
     fn deref(&self) -> &Request {
         &self.request
+    }
+}
+
+/// Opt-in tracking of the oldest queued (unstarted) DirectStorage read age,
+/// used by `LARP_STREAM_SPEED_RULE=soft` to back off under queue backlog.
+static QUEUE_AGE_CLOCK: OnceLock<Instant> = OnceLock::new();
+static QUEUE_AGE_OLDEST: AtomicU64 = AtomicU64::new(0);
+
+/// Enables lock-free tracking of the oldest pending DirectStorage read age.
+pub fn observe_queue_age() {
+    QUEUE_AGE_CLOCK.get_or_init(Instant::now);
+}
+
+#[inline]
+pub(super) fn queue_age_observed() -> bool {
+    QUEUE_AGE_CLOCK.get().is_some()
+}
+
+#[inline]
+pub(super) fn queue_age_now() -> Option<Instant> {
+    queue_age_observed().then(Instant::now)
+}
+
+pub(super) fn publish_queue_age(oldest: Option<Instant>) {
+    if let Some(start) = QUEUE_AGE_CLOCK.get() {
+        let encoded = oldest.map_or(0, |at| 1 + at.saturating_duration_since(*start).as_micros() as u64);
+        QUEUE_AGE_OLDEST.store(encoded, Ordering::Relaxed);
+    }
+}
+
+/// Age in microseconds of the oldest queued (not yet started) DirectStorage
+/// read, or `0` when empty or not observed.
+pub fn oldest_pending_us() -> u64 {
+    match (QUEUE_AGE_OLDEST.load(Ordering::Relaxed), QUEUE_AGE_CLOCK.get()) {
+        (0, _) | (_, None) => 0,
+        (stamp, Some(start)) => (start.elapsed().as_micros() as u64).saturating_sub(stamp - 1),
     }
 }
 
@@ -3500,6 +3558,31 @@ mod queue_tests {
         assert_eq!(fresh_token & 1, 1);
         assert!(state.first_poll[0].compare_exchange(stale_token, 77 << 1, Ordering::Relaxed, Ordering::Relaxed).is_err());
         assert_eq!(state.first_poll[0].load(Ordering::Relaxed), fresh_token);
+    }
+
+    #[test]
+    fn queue_age_tracks_oldest_pending_and_clears_on_start_or_close() {
+        observe_queue_age();
+        let mut lanes = test_lanes(64 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 1 << 20);
+        let first_at = lanes.lanes[&1].reads.front().unwrap().1.submitted_at.expect("stamped");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        push_read(&mut lanes, 2, 1 << 20);
+        let second_at = lanes.lanes[&2].reads.front().unwrap().1.submitted_at.expect("stamped");
+        assert!(second_at >= first_at);
+        assert_eq!(lanes.oldest_pending(), Some(first_at));
+
+        let job = lanes.start().expect("first read starts");
+        assert_eq!(job.lane, 1);
+        assert_eq!(lanes.oldest_pending(), Some(second_at));
+        lanes.finish(&job, Ok(()));
+
+        lanes.lanes.remove(&2);
+        lanes.publish_oldest_pending();
+        assert_eq!(lanes.oldest_pending(), None);
+        assert_eq!(oldest_pending_us(), 0);
     }
 
     fn test_req(source_size: u32, options: u64) -> Request {

@@ -1302,6 +1302,15 @@ impl Table {
     fn hot(&self, i: u32) -> Option<&HotEntry> {
         self.0.get(i as usize / PAGE)?.get()?.hot.get(i as usize % PAGE)
     }
+
+    /// Whether entry `i` currently holds (or is busy making) a kept view.
+    fn holds(&self, i: u32) -> bool {
+        let Some(e) = self.made(i) else { return false };
+        if e.used.load(Relaxed) != 0 || e.hot.key.load(Acquire) != 0 {
+            return true;
+        }
+        e.cold.kept.try_lock().map_or(true, |g| g.is_some())
+    }
 }
 
 static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
@@ -1475,6 +1484,69 @@ struct Named {
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
+    /// By entry: `(key, place, last_frame_written)`.
+    given: Vec<(u64, u64, u64)>,
+    /// Cursor for incremental recycling of old unused entries, and count recycled.
+    look: u32,
+    old: u64,
+}
+
+/// Entries of [`PLACED_TABLE`] given out past which old unused ones are recycled.
+const MANY: u32 = 1 << 18;
+/// Age threshold in frames since last record write before an idle entry may be recycled.
+const OLD: u64 = 3600;
+/// Maximum candidate entries scanned per new allocation when recycling.
+const LOOKS: u32 = 16;
+
+impl Named {
+    /// Ends entry `i` (`key` removed from `by_record`, generation bumped, pushed to `free`).
+    fn end(&mut self, i: u32, key: u64) {
+        self.by_record.remove(&key);
+        if let Some(e) = PLACED_TABLE.made(i) {
+            // The generation first: a making that stores its view after
+            // this looks at it again and clears what it stored
+            // ([`take_entry`]).
+            let generation = e.cold.generation.load(Acquire);
+            e.cold.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+            if e.hot.key.swap(0, AcqRel) != 0 {
+                moved_now();
+            }
+        }
+        self.free.push(i);
+        count(N::NamedEnded);
+    }
+
+    /// Recycles one old unused entry once `self.next >= MANY` (adapted from Yotikz v4.5.4, GPL-3.0).
+    fn old(&mut self, frame: u64) {
+        self.old_with(frame, MANY, OLD, LOOKS, |i| PLACED_TABLE.holds(i));
+    }
+
+    fn old_with(&mut self, frame: u64, many: u32, old_age: u64, looks: u32, holds: impl Fn(u32) -> bool) -> bool {
+        if self.next < many {
+            return false;
+        }
+        for _ in 0..looks {
+            let i = self.look % self.next;
+            self.look = i + 1;
+            let Some(&(key, place, at)) = self.given.get(i as usize) else { continue };
+            if at.saturating_add(old_age) > frame
+                || holds(i)
+                || self.by_record.get(&key).is_none_or(|found| found.0 != i)
+            {
+                continue;
+            }
+            if let Some(there) = self.by_place.get_mut(&place) {
+                there.retain(|&(n, _)| n != i);
+                if there.is_empty() {
+                    self.by_place.remove(&place);
+                }
+            }
+            self.end(i, key);
+            self.old += 1;
+            return true;
+        }
+        false
+    }
 }
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 
@@ -1486,9 +1558,16 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
+    let frame = crate::frame::current();
     if let Some(&found) = named.by_record.get(&key) {
+        if let Some(given) = named.given.get_mut(found.0 as usize) {
+            given.2 = frame;
+        }
         count(N::NamedAgain);
         return Some(found);
+    }
+    if named.free.is_empty() {
+        named.old(frame);
     }
     let i = match named.free.pop() {
         Some(i) => i,
@@ -1496,11 +1575,13 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
             let i = named.next;
             PLACED_TABLE.entry(i)?;
             named.next += 1;
+            named.given.push((0, 0, 0));
             i
         }
     };
     let e = PLACED_TABLE.entry(i)?;
-    // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
+    named.given[i as usize] = (key, place, frame);
+    // (Moved under this lock alone, here and in [`Named::end`]: 1 at the first.)
     let generation = e.cold.generation.load(Acquire).max(1);
     e.cold.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
@@ -1524,19 +1605,7 @@ pub(crate) fn left(start: u64, end: u64) {
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.cold.generation.load(Acquire);
-                e.cold.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.hot.key.swap(0, AcqRel) != 0 {
-                    moved_now();
-                }
-            }
-            named.free.push(i);
-            count(N::NamedEnded);
+            named.end(i, key);
         }
     }
 }
@@ -4079,5 +4148,31 @@ mod entry_busy_direct_tests {
         let expected = ((generation + 1) & super::super::GENERATIONS).max(1);
         assert_eq!(e.cold.generation.load(Acquire), expected);
         assert!(matches!(take_kept(i, generation), Got::Gone));
+    }
+
+    #[test]
+    fn old_unused_named_entries_recycle_without_touching_recent_ones() {
+        let mut n = Named::default();
+        // Entry 0: old (frame 10), held -> skipped.
+        // Entry 1: old (frame 10), unheld -> recycled.
+        // Entry 2: recent (frame 3600), unheld -> skipped.
+        n.next = 3;
+        n.given = vec![(0xAA, 0x1000, 10), (0xBB, 0x2000, 10), (0xCC, 0x3000, 3600)];
+        n.by_record.insert(0xAA, (0, 1));
+        n.by_record.insert(0xBB, (1, 1));
+        n.by_record.insert(0xCC, (2, 1));
+        n.by_place.insert(0x1000, vec![(0, 0xAA)]);
+        n.by_place.insert(0x2000, vec![(1, 0xBB)]);
+        n.by_place.insert(0x3000, vec![(2, 0xCC)]);
+
+        assert!(n.old_with(3610, 3, 3600, 3, |i| i == 0));
+        assert_eq!(n.old, 1);
+        assert_eq!(n.free, vec![1]);
+        assert!(n.by_record.contains_key(&0xAA));
+        assert!(!n.by_record.contains_key(&0xBB));
+        assert!(n.by_record.contains_key(&0xCC));
+        assert!(!n.by_place.contains_key(&0x2000));
+        // Second pass finds no remaining old unheld entry.
+        assert!(!n.old_with(3610, 3, 3600, 3, |i| i == 0));
     }
 }

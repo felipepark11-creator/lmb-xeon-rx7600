@@ -124,6 +124,7 @@ unsafe extern "C" fn place_common(
 
 unsafe extern "C" {
     fn larp_d3d12ma_set_narrow_search(enabled: i32);
+    fn larp_d3d12ma_avoid(heap: *mut c_void);
     fn larp_d3d12ma_set_place_common(cb: PlaceCommonFn);
     #[cfg(test)]
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, track: i32, heaps: *mut *mut c_void) -> HRESULT;
@@ -223,6 +224,14 @@ static CHOSEN: AtomicU64 = AtomicU64::new(BLOCK);
 
 pub(crate) fn block() -> u64 {
     CHOSEN.load(Ordering::Relaxed)
+}
+
+/// Marks `heap` (`ID3D12Heap*` as `u64`, or `0` to clear) as the sparse block currently
+/// being emptied by mip compaction so new placements prefer other blocks first and only
+/// fall back to `heap` before creating a new block (adapted from Yotikz v4.5.6, GPL-3.0).
+pub(crate) fn avoid(heap: u64) {
+    // SAFETY: pointer value is only compared against live `NormalBlock::GetHeap()` pointers, never dereferenced.
+    unsafe { larp_d3d12ma_avoid(heap as usize as *mut c_void) };
 }
 
 #[repr(C)]

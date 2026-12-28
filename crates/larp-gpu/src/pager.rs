@@ -176,6 +176,8 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// Where the title keeps the address of its watch over a starved pool ([`relieve`]).
+    pub watch: usize,
     /// `g_sys_pause_q`, the title's pause reasons (a byte), of which
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
@@ -705,6 +707,71 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// In the title's watch: the last step it took against a starved pool (-1 for none, 5 the last),
+/// and the times it found nothing to let go with every step taken.
+const WATCH_STEP: usize = 0xDFC;
+const WATCH_SPENT: usize = 0xDF0;
+const RELIEF_MARGIN: u64 = 192 << 20;
+
+/// Whether the title is running out of ways to make room: it took a second step, or has none left.
+fn runs_out(step: i32, spent: u32) -> bool {
+    step >= 1 || spent > 0
+}
+
+/// The pool's budget for a title that runs out ([`runs_out`]) with `pool` handed out and `current`
+/// in force: room above what it holds, up to its `own`; never less than it was.
+fn relief(pool: u64, current: u64, own: u64) -> u64 {
+    current.max(pool.saturating_add(RELIEF_MARGIN).min(own)) & !0xFFFF
+}
+
+/// Before each of the title's in-game ticks: gives a starved pool room up to the title's own
+/// budget so its watch does not terminate the game with `0x80000003` (adapted from Yotikz v4.5.2,
+/// GPL-3.0).
+pub fn relieve() {
+    let Some(t) = TITLE.get() else { return };
+    let own = OWN.load(Relaxed);
+    if own == 0 || t.watch == 0 {
+        return;
+    }
+    // SAFETY: the title's global, eight aligned bytes in its mapped image: null, or its watch,
+    // which lives as long as the title; both counts are four aligned bytes of it.
+    let (step, spent) = unsafe {
+        let watch = (t.watch as *const usize).read_volatile();
+        if watch == 0 {
+            return;
+        }
+        (
+            ((watch + WATCH_STEP) as *const i32).read_volatile(),
+            ((watch + WATCH_SPENT) as *const u32).read_volatile(),
+        )
+    };
+    if !runs_out(step, spent) {
+        return;
+    }
+    // SAFETY: the title's pool use and budget, eight aligned bytes each, read and written whole.
+    let (pool, current, now) = unsafe {
+        let budget = t.budget as *mut u64;
+        let (pool, current) = ((t.used as *const u64).read_volatile(), budget.read_volatile());
+        let now = relief(pool, current, own);
+        if now > current {
+            budget.write_volatile(now);
+        }
+        (pool, current, now)
+    };
+    if now > current {
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let times = TIMES.fetch_add(1, Relaxed) + 1;
+        if times <= 16 || times.is_power_of_two() {
+            tracing::info!(
+                "streamed memory: the title runs out of room (step {step}, {spent} times with none left) with {} MB held: its pool's budget {} MB -> {} MB so that it goes on ({times} times so far)",
+                pool >> 20,
+                current >> 20,
+                now >> 20
+            );
+        }
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -3115,6 +3182,7 @@ mod tests {
             starved: T_STARVED.as_ptr() as usize,
             peak: T_PEAK.as_ptr() as usize,
             categories: T_CATEGORIES.as_ptr() as usize,
+            watch: 0,
             pause: T_PAUSE.as_ptr() as usize,
             save_buffers: [T_SAVES[0].as_ptr() as usize, T_SAVES[1].as_ptr() as usize],
         });
@@ -4080,5 +4148,19 @@ mod tests {
     fn unarm_lend_after(f: impl FnOnce()) -> bool {
         f();
         unarm_lend()
+    }
+
+    #[test]
+    fn a_title_out_of_room_is_given_some() {
+        const MB: u64 = 1 << 20;
+        let given = |pool: u64, current: u64| relief(pool * MB, current * MB, 3977 * MB) / MB;
+        assert_eq!(given(2641, 2641), 2833);
+        assert_eq!(given(2700, 2833), 2892);
+        assert_eq!(given(3900, 3900), 3977, "capped at the title's own budget");
+        assert_eq!(given(1000, 2641), 2641, "never lowers the budget");
+        assert_eq!(
+            [runs_out(-1, 0), runs_out(0, 0), runs_out(1, 0), runs_out(5, 2)],
+            [false, false, true, true]
+        );
     }
 }

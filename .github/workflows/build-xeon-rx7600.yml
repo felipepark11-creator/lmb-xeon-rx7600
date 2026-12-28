@@ -124,7 +124,13 @@ jobs:
             @("larp-hle", "--lib", "barrier_prio_drains_realtime_ring_queues_in_fifo_submission_order"),
             @("larp-hle", "--lib", "barrier_prio_serves_polled_sync_lane_immediately_up_to_cap"),
             @("larp-hle", "--lib", "status_array_records_first_poll_and_ignores_stale_poll_after_reuse"),
-            @("larp-hle", "--lib", "dstorage::shield::tests")
+            @("larp-hle", "--lib", "dstorage::shield::tests"),
+            @("larp-gpu", "--lib", "compact_avoid_picks_first_uncooled_sparse_heap"),
+            @("larp-gpu", "--lib", "a_title_out_of_room_is_given_some"),
+            @("larp-gpu", "--lib", "old_unused_named_entries_recycle_without_touching_recent_ones"),
+            @("larp-game", "--lib", "speed_rule_entry_compares_the_mapped_vehicle_flag"),
+            @("larp-hle", "--lib", "queue_age_tracks_oldest_pending_and_clears_on_start_or_close"),
+            @("larp", "--bin", "larp", "stream_speed::tests")
           )
           function Invoke-CargoChecked([string[]]$CargoArgs) {
             Write-Host "=== cargo $($CargoArgs -join ' ') ==="
@@ -209,14 +215,14 @@ jobs:
           $sha256 = (Get-FileHash "$out\bin\larp.exe" -Algorithm SHA256).Hash
           $commit = (git rev-parse --short=12 HEAD).Trim()
           @"
-          LarpMoreBetter v0.8.1 Custom Build v5 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
+          LarpMoreBetter v0.8.1 Custom Build v6 (Cache: NONE) - Xeon E5-2666 v3 (Haswell-EP) + AMD RX 7600 (8 GB)
           Commit:   $commit
           Profile:  dist (Fat LTO, codegen-units=1)
           Flags:    $env:RUSTFLAGS
           C/C++:    $env:CFLAGS
           SHA-256:  $sha256
 
-          Included audited patches (v1 + v2 + v3 + v4 + v5):
+          Included audited patches (v1 + v2 + v3 + v4 + v5 + v6):
           1.  Issue #594: AMD_PLAIN_BRANCHES + SUN_TILE_PACK (2f03a2df10503cef) + RDNA3 fold_ped_search
           2.  PR #459:    Glass reflection per-lane UV alpha test fix (6 reflection V-buffer shaders)
           3.  PR #552:    CS_GenerateMaterialMasks 256-frame fade noise (removes fixed grain)
@@ -270,6 +276,10 @@ jobs:
           51. PR #842:    FIFO realtime DirectStorage ring drainage + polled sync escape (LARP_DSTORAGE_BARRIER_PRIO)
           52. PR #844:    Rolling 60ms/100ms CPU priority shield for primary DirectStorage readers (LARP_DSTORAGE_SHIELD)
           53. Vodka-RDNA: Parallel heap buffer-view burst helpers on weapon draw/gunfights (LARP_HEAP_PASS_HELPERS)
+          54. Yotikz 4.5.6: Avoid refilling draining sparse texture heaps in D3D12MA (larp_d3d12ma_avoid)
+          55. Yotikz 4.5.2: Relieve starved streaming pool watchdog before 0x80000003 kill (pager::relieve)
+          56. Yotikz 4.5.4: Recycle old unused PLACED_TABLE named entries for long city sessions (Named::old)
+          57. LMB PR #843:  Opt-in VRAM-gated high-speed vehicle rising-band rule (LARP_STREAM_SPEED_RULE)
           "@ | Set-Content -Path "$out\BUILD-INFO.txt" -Encoding utf8
 
       - name: Upload artifact
